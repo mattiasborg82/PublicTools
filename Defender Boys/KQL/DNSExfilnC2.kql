@@ -1,3 +1,5 @@
+// Defender Boys
+// DNS C2 Communication
 let TimeWindow = 5m;
 let MinUniqueChildren = 20;
 let MinTotalQueries = 20;
