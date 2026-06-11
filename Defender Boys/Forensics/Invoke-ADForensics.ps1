@@ -17,6 +17,7 @@ function Invoke-ADForensicChanges {
         Invoke-ADForensicChanges -OutputPath "C:\Exports\AD-Forensic" -CollectGPOs -IncludeGpoXmlReports -IncludeSysvolScan -IncludeAclDetails -IncludeDeletedObjects -IncludeUserProfileFileInventory -UserProfilePath "C:\Users" -UserProfileFileDepth 3 -IncludeUserProfileFileHashes
     .NOTES
         Author: Defender Boys
+        @MattiasBorg82
     #>
     [CmdletBinding()]
     param(
@@ -354,7 +355,7 @@ function Invoke-ADForensicChanges {
             )
             $items = @($script:Rows | Where-Object { $_.Type -eq $Type })
             if ($items.Count -gt 0) {
-                $items | Invoke-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+                $items | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
             }
             else {
                 @([pscustomobject]@{
@@ -365,7 +366,7 @@ function Invoke-ADForensicChanges {
                         Finding          = "No rows collected"
                         Severity         = "Info"
                         Source           = "Invoke-TypeCsv"
-                    }) | Invoke-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+                    }) | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
             }
         }
 
@@ -730,7 +731,7 @@ function Invoke-ADForensicChanges {
         $warningsPath = Join-Path $OutputPath ("Warnings-{0}.txt" -f $timestamp)
         $perTypePath = Join-Path $OutputPath "Per-Type"
 
-        $script:Rows | Sort-Object Type, Severity, WhenChanged, Name | Invoke-Csv -LiteralPath $normalizedPath -NoTypeInformation -Encoding UTF8
+        $script:Rows | Sort-Object Type, Severity, WhenChanged, Name | Export-Csv -LiteralPath $normalizedPath -NoTypeInformation -Encoding UTF8
         Invoke-TypeCsv -Type "Users" -Path $usersPath
         Invoke-TypeCsv -Type "Computers" -Path $computersPath
         Invoke-TypeCsv -Type "Groups" -Path $groupsPath
@@ -739,7 +740,7 @@ function Invoke-ADForensicChanges {
         if (-not (Test-Path -LiteralPath $perTypePath)) { New-Item -ItemType Directory -Path $perTypePath -Force | Out-Null }
         $script:Rows | Group-Object Type | ForEach-Object {
             $typeSafe = $_.Name -replace '[\\/:*?"<>|]', '_'
-            $_.Group | Invoke-Csv -LiteralPath (Join-Path $perTypePath ("{0}-{1}.csv" -f $typeSafe, $timestamp)) -NoTypeInformation -Encoding UTF8
+            $_.Group | Export-Csv -LiteralPath (Join-Path $perTypePath ("{0}-{1}.csv" -f $typeSafe, $timestamp)) -NoTypeInformation -Encoding UTF8
         }
 
         $script:Warnings | Set-Content -LiteralPath $warningsPath -Encoding UTF8
@@ -753,11 +754,12 @@ function Invoke-ADForensicChanges {
         Write-Ok "Warnings file: $warningsPath"
         Write-Host "ExecutionGuid: $script:ExecutionGuid" -ForegroundColor Gray
         Write-Host "CollectionServer: $script:CollectionServer" -ForegroundColor Gray
-
+                    
         [pscustomobject]@{
             ExecutionGuid                   = $script:ExecutionGuid
             CollectionServer                = $script:CollectionServer
             OutputPath                      = (Resolve-Path -LiteralPath $OutputPath).Path
+            GPOXmlReportPath                = if([bool]$IncludeGpoXmlReports){(Resolve-Path -LiteralPath $gpoReportPath).Path}else{[bool]$IncludeGpoXmlReports}
             NormalizedCsv                   = $normalizedPath
             UsersCsv                        = $usersPath
             ComputersCsv                    = $computersPath
@@ -780,5 +782,7 @@ function Invoke-ADForensicChanges {
     }
 }
 
+#Invoke-ADForensicChanges -OutputPath "C:\Exports\AD-ForensicTest" -CollectGPOs -IncludeGpoXmlReports -IncludeSysvolScan -IncludeUserProfileFileInventory -UserProfilePath "C:\Users" -UserProfileFileDepth 3
+#Invoke-ADForensicChanges -OutputPath "C:\Exports\AD-ForensicTest" -CollectGPOs -IncludeGpoXmlReports -IncludeSysvolScan -IncludeUserProfileFileInventory -UserProfilePath "C:\Users" -UserProfileFileDepth 3 -ChangedSince ((get-date).AddDays(-100)) -IncludeAclDetails -IncludeDeletedObjects
+#Invoke-ADForensicChanges -OutputPath "C:\Exports\AD-ForensicTest"
 
-Invoke-ADForensicChanges -OutputPath C:\Temp\ADCase
