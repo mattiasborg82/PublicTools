@@ -1,0 +1,449 @@
+//Account changes
+let T = WinEvents;
+T
+| extend EventID = toint(EventId)
+| where EventID in (4720, 4722, 4723, 4724, 4725, 4726, 4738, 4740, 4767)
+| project TimeCreated, Computer, EventID, UserName, MapDescription, PayloadData1, PayloadData2, PayloadData3, Payload
+| order by TimeCreated desc
+
+//Delegation changes
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 5136
+| where Raw has_any ("msDS-AllowedToDelegateTo", "msDS-AllowedToActOnBehalfOfOtherIdentity", "servicePrincipalName", "userAccountControl")
+| project TimeCreated, Computer, UserName, PayloadData1, PayloadData2, PayloadData3, PayloadData4, Payload
+| order by TimeCreated desc
+
+
+//Privileged group changes
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID in (4728, 4729, 4732, 4733, 4756, 4757)
+| where Raw has_any ("Domain Admins", "Enterprise Admins", "Administrators", "Schema Admins", "Account Operators", "Backup Operators", "DnsAdmins")
+| project TimeCreated, Computer, EventID, UserName, MapDescription, PayloadData1, PayloadData2, PayloadData3, Payload
+| order by TimeCreated desc
+
+//GPO changes
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID in (5136, 5137, 5139, 5141, 4739)
+| where Raw has_any ("groupPolicyContainer", "gPCFileSysPath", "gPCMachineExtensionNames", "gPCUserExtensionNames", "Policies", "nTSecurityDescriptor")
+| project TimeCreated, Computer, EventID, UserName, PayloadData1, PayloadData2, PayloadData3, PayloadData4, Payload
+| order by TimeCreated desc
+
+//Suspicious file access over network shares/Remote admin share staging
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 5145
+| where Raw has_any ("ADMIN$", "C$", "IPC$")
+| where Raw has_any (".exe", ".dll", ".bat", ".ps1", ".vbs", ".tmp", ".zip", ".7z")
+| project TimeCreated, Computer, UserName, RemoteHost, PayloadData1, PayloadData2, PayloadData3, PayloadData4, Payload
+| order by TimeCreated desc
+
+
+//NTDS.dit / shadow copy dumping
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 4688
+| extend CommandLine = extract(@"CommandLine[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| where CommandLine has_any ("ntds.dit", "ntdsutil", " ifm ", "vssadmin", "diskshadow", "wbadmin", "esentutl", "GLOBALROOT")
+| project TimeCreated, Computer, UserName, CommandLine, Payload
+| order by TimeCreated desc
+
+
+//Event log clearing / audit tampering
+let T = WinEvents;
+T
+| extend EventID = toint(EventId)
+| where EventID in (1102, 1100, 1104, 1105, 4719, 4902, 4904, 4905, 4906, 4907, 4912)
+| project TimeCreated, Computer, EventID, UserName, Provider, Channel, MapDescription, Payload
+| order by TimeCreated desc
+
+
+
+let T = union WinEvents, WinEvents2;
+T
+| extend EventID = toint(EventId)
+| where EventID in (4662)
+| where Computer contains "DC"
+| where PayloadData5 contains "0x100"
+| where Payload contains "{1131f6ad-9c07-11d1-f79f-00c04fc2dcd2}" or Payload contains "{1131f6aa-9c07-11d1-f79f-00c04fc2dcd2}"
+     or Payload contains "{9923a32a-3607-11d2-b9be-0000f87a36b2}" or Payload contains "{89e95b76-444d-4c62-991a-0facbeda640c}" or Payload contains "Replicating Directory Changes all" or Payload contains "{19195a5b-6da0-11d0-afd3-00c04fd930c9}"
+     | where UserName endswith "administrator"
+
+//Suspicious process execution on DC
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 4688
+| extend NewProcessName = extract(@"NewProcessName[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend CommandLine = extract(@"CommandLine[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| where CommandLine has_any (
+"mimikatz", "sekurlsa", "lsadump", "dcsync", "secretsdump", "ntdsutil",
+"vssadmin", "diskshadow", "procdump", "rundll32 comsvcs.dll",
+"SharpHound", "BloodHound", "AdFind", "Invoke-BloodHound",
+"lsassy", "crackmapexec", "netexec", "rubeus")
+| project TimeCreated, Computer, UserName, NewProcessName, CommandLine, Payload
+| order by TimeCreated desc
+
+//Successful logon after failures
+let T = WinEvents2;
+let Failures = T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID in (4625, 4771)
+| extend IpAddress = extract(@"IpAddress[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| summarize FirstFail=min(TimeCreated), LastFail=max(TimeCreated), Failed=count() by UserName, IpAddress
+| where Failed >= 5;
+let Success = T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 4624
+| extend IpAddress = extract(@"IpAddress[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| project SuccessTime=TimeCreated, UserName, IpAddress, Raw;
+Failures
+| join kind=inner Success on UserName, IpAddress
+| where SuccessTime between (LastFail .. LastFail + 30m)
+| order by SuccessTime asc
+
+
+//AS-REP roasting
+let T = WinEvents;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 4768
+| extend PreAuthType = extract(@"PreAuthType[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend IpAddress = extract(@"IpAddress[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| where PreAuthType in ("0", "-")
+| summarize Count=count(), Users=make_set(UserName, 50) by bin(TimeCreated, 10m), IpAddress
+| where Count > 3
+| order by Count desc
+
+//Kerberoasting
+let T = union WinEvents, WinEvents2;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 4769
+| extend ServiceName = extract(@"ServiceName[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend TicketEncryptionType = extract(@"TicketEncryptionType[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend IpAddress = extract(@"IpAddress[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| where TicketEncryptionType in ("0x17", "23")
+| where ServiceName !endswith "$"
+| summarize Count=count(), Services=dcount(ServiceName), ServiceList=make_set(ServiceName, 25) by bin(TimeCreated, 10m), UserName, IpAddress
+| where Count > 5 or Services > 3
+| order by Count desc
+
+
+//Password spray / brute force
+let T = WinEvents2;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID in (4625, 4771)
+| extend IpAddress = extract(@"IpAddress[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| summarize Failed=count(), Users=dcount(UserName), UserList=make_set(UserName, 50) by bin(TimeCreated, 10m), IpAddress
+| where Failed > 20 or Users > 10
+| order by Failed desc
+
+
+//Normalization block 
+let T = WinEvents;
+let E = T
+| extend EventID = toint(EventId)
+| extend Time = todatetime(TimeCreated)
+| extend Raw = tostring(Payload)
+| extend SrcIp = extract(@"IpAddress[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend LogonType = extract(@"LogonType[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend CommandLine = extract(@"CommandLine[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend NewProcessName = extract(@"NewProcessName[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend SubjectLogonId = extract(@"SubjectLogonId[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend TargetUserName = extract(@"TargetUserName[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend ServiceName = extract(@"ServiceName[^#]+#text"":""?([^"",}]+)", 1, Raw)
+| extend TicketEncryptionType = extract(@"TicketEncryptionType[^#]+#text"":""?([^"",}]+)", 1, Raw);
+
+
+//DCSync / replication abuse
+let T = WinEvents2;
+T
+| extend EventID = toint(EventId), Raw = tostring(Payload)
+| where EventID == 4662
+| where PayloadData5 has "0x100" or Raw has "0x100"
+| where Raw has_any (
+"1131f6aa-9c07-11d1-f79f-00c04fc2dcd2",
+"1131f6ad-9c07-11d1-f79f-00c04fc2dcd2",
+"89e95b76-444d-4c62-991a-0facbeda640c")
+| where UserName !endswith "$"
+| project TimeCreated, Computer, UserName, PayloadData2, PayloadData3, PayloadData4, PayloadData5, Raw
+| order by TimeCreated asc
+
+
+//4662 burst / LDAP or AD object enumeration
+let T = WinEvents;
+T
+| extend EventID = toint(EventId)
+| where EventID == 4662
+| summarize Events=count(), Objects=dcount(PayloadData3), Accesses=make_set(PayloadData5, 20) by bin(TimeCreated, 5m), UserName, Computer
+| where Events > 100 or Objects > 50
+| order by Events desc
+
+
+
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", tostring(short), " ", tostring(['desc']), " ", tostring(filename), " ", tostring(extra), " ", tostring(format), " ")
+| extend TextLower = tolower(Text)
+| extend Path = tostring(filename)
+| extend IsFile = source =~ "FILE" or sourcetype has_any ("File stat", "NTFS file stat");
+P
+| take 10
+
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ", format, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (
+"mimikatz","sekurlsa","lsadump","dcsync","rubeus","kerberoast","asreproast",
+"sharphound","bloodhound","adfind","powerview","invoke-bloodhound",
+"rclone","mega.nz","megasync","winscp","filezilla","pscp","scp.exe","sftp",
+"ngrok","cloudflared","chisel","frpc","frps","ligolo","tailscale","zerotier",
+"anydesk","screenconnect","connectwise","splashtop","teamviewer","rustdesk",
+"cobaltstrike","beacon","sliver","havoc","brute rat","metasploit",
+"procdump","comsvcs.dll","lsass","ntds.dit","vssadmin","diskshadow","esentutl",
+"wevtutil cl","clear-eventlog","auditpol","fsutil usn deletejournal")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+//PowerShell execution and encoded commands
+let P =
+Plaso
+| extend TimeGenerated = datetime_add("tick", tolong(time / 1tick), date)
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any ("powershell", "pwsh", "-enc", "-encodedcommand", "frombase64string", "iex", "invoke-expression", "downloadstring", "webclient", "invoke-webrequest", "iwr ", "irm ")
+| extend EncodedCandidate = extract(@"(?i)(?:-enc(?:odedcommand)?\s+)([A-Za-z0-9+/=]{20,})", 1, Text)
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, EncodedCandidate, short, ['desc'], filename
+| order by TimeGenerated asc
+
+//PowerShell execution and encoded commands
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any ("powershell", "pwsh", "-enc", "-encodedcommand", "frombase64string", "iex", "invoke-expression", "downloadstring", "webclient", "invoke-webrequest", "iwr ", "irm ")
+| extend EncodedCandidate = extract(@"(?i)(?:-enc(?:odedcommand)?\s+)([A-Za-z0-9+/=]{20,})", 1, Text)
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, EncodedCandidate, short, ['desc'], filename
+| order by TimeGenerated asc
+
+//CMD suspicious commands
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has "cmd.exe" or TextLower has_any (" /c ", " /k ")
+| where TextLower has_any (
+"whoami","net user","net group","nltest","dsquery","setspn","ipconfig","route print",
+"tasklist","quser","qwinsta","dir /s","copy ","xcopy","robocopy","del ","erase ",
+"wevtutil","vssadmin","reg save","reg query","sc.exe","schtasks")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename
+| order by TimeGenerated asc
+
+//C2 / tunneling / remote access tools
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (
+"ngrok","cloudflared","cloudflare tunnel","chisel","frpc","frps","ligolo","socat",
+"plink.exe","ssh.exe -r","reverse tunnel","tailscale","zerotier","wireguard",
+"anydesk","teamviewer","screenconnect","connectwise","rustdesk","splashtop",
+"beacon","cobaltstrike","sliver","havoc","mythic","metasploit")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+//Rclone and exfil tooling
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (
+"rclone","rclone.conf","mega.nz","megasync","winscp","filezilla","pscp.exe","scp.exe",
+"sftp.exe","azcopy","aws.exe","gcloud","dropbox","onedrive","googledrive",
+"curl.exe","wget.exe")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+//Archive creation before exfiltration
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (".zip", ".7z", ".rar", ".tar", ".gz")
+| where TextLower has_any ("users\\", "desktop", "documents", "downloads", "ntds.dit", "sysvol", "backup", "export", "dump")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+
+NTDS.dit / registry hive dumping
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (
+"ntds.dit","\\system32\\config\\sam","\\system32\\config\\security",
+"\\system32\\config\\system","ntdsutil","ifm","vssadmin","diskshadow",
+"esentutl","reg save","volume shadow copy","globalroot")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+//Evidence removal: deleted/cleared logs and forensic artifacts
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (
+"wevtutil cl","clear-eventlog","remove-eventlog","auditpol /clear",
+"del ","erase ","sdelete","cipher /w","fsutil usn deletejournal",
+"ccleaner","bleachbit","cleanmgr","recent\\","prefetch","jumplist",
+"automaticdestinations-ms","customdestinations-ms","powershell\\psreadline",
+"consolehost_history.txt")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+Recently created suspicious binaries/scripts
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where source =~ "FILE"
+| where type has "Creation" or MACB has "B"
+| where TextLower has_any (".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta", ".scr")
+| where TextLower has_any ("\\users\\", "\\programdata\\", "\\windows\\temp\\", "\\temp\\", "\\appdata\\", "\\public\\", "\\perflogs\\")
+| project TimeGenerated, MACB, sourcetype, type, user, host, filename, short, ['desc'], extra
+| order by TimeGenerated asc
+
+//Execution artifacts: Amcache, ShimCache, Prefetch, UserAssist
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where format has_any ("appcompatcache", "amcache", "prefetch", "userassist") 
+   or sourcetype has_any ("AppCompatCache", "Amcache", "Prefetch", "UserAssist")
+| where TextLower has_any (
+"powershell","cmd.exe","rundll32","regsvr32","mshta","wscript","cscript",
+"mimikatz","rubeus","sharphound","rclone","ngrok","procdump","psexec","paexec")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+//Persistence: Run keys, services, scheduled tasks, WMI
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where TextLower has_any (
+"\\run]", "\\runonce]", "currentversion\\run", "taskcache", "scheduled task",
+"\\services\\", "imagepath", "servicedll", "winlogon", "shell", "userinit",
+"wmipersistence", "__eventfilter", "commandlineeventconsumer", "filtertoconsumerbinding")
+| where TextLower has_any (
+"powershell","cmd.exe","wscript","cscript","mshta","rundll32","regsvr32",
+"programdata","appdata","temp","public","users\\")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+//Browser downloads / URLs / potential payload retrieval
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where sourcetype has_any ("Chrome", "Firefox", "Edge", "Typed URLs", "Internet Explorer")
+   or format has_any ("chrome", "firefox", "edge", "typed_urls")
+| where TextLower has_any (".exe", ".dll", ".ps1", ".zip", ".7z", ".rar", "pastebin", "githubusercontent", "raw.githubusercontent", "discord", "telegram", "transfer.sh", "anonfiles")
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+//Suspicious file deletion / unallocated indicators
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text);
+P
+| where source =~ "FILE"
+| where TextLower has "is_allocated: false"
+   or notes has_any ("Deleted", "deleted")
+   or TextLower has_any ("$recycle.bin", "\\recycler\\")
+| where TextLower has_any (".exe", ".dll", ".ps1", ".bat", ".cmd", ".zip", ".7z", ".rar", ".log", ".evtx", "ntds.dit", "lsass")
+| project TimeGenerated, MACB, sourcetype, type, user, host, filename, short, ['desc'], extra
+| order by TimeGenerated asc
+
+//Timeline clustering around a hit
+//After finding a suspicious timestamp, pivot like this:
+let HitTime = datetime(2026-04-16 13:51:24);
+Plaso
+| extend TimeGenerated = ['date']
+| where TimeGenerated between (HitTime - 15m .. HitTime + 15m)
+| project TimeGenerated, MACB, source, sourcetype, type, user, host, short, ['desc'], filename, extra
+| order by TimeGenerated asc
+
+
+//Find rare programs from user-writable paths
+let P =
+Plaso
+| extend TimeGenerated = ['date']
+| extend Text = strcat(" ", short, " ", ['desc'], " ", filename, " ", extra, " ")
+| extend TextLower = tolower(Text)
+| extend Exe = extract(@"(?i)([a-z0-9_\-\. ]+\.exe)", 1, TextLower);
+P
+| where isnotempty(Exe)
+| where TextLower has_any ("\\users\\", "\\programdata\\", "\\windows\\temp\\", "\\appdata\\local\\temp\\", "\\public\\")
+| summarize FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated), Count=count(), Paths=make_set(filename, 10), Examples=make_set(short, 5) by Exe
+| where Count < 10
+| order by FirstSeen asc
+
+
+Good investigation workflow
+
+Run these first:
+
+1. triage query
+2. PowerShell encoded commands
+3. NTDS.dit / hive dumping
+4. rclone/exfil tooling
+5. evidence removal
+6. recently created binaries/scripts
+7. execution artifacts
+8. persistence
