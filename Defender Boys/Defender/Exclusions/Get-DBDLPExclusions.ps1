@@ -1,6 +1,7 @@
 function Get-DBDLPExclusions {
     <#
-     Provided by Defender Boys https://www.defenderboys.com
+     Provided by Defender Boys https://www.defenderboys.com 
+     Retrieves the DLP exclusions from the Windows Defender registry configuration.
      @mattiasborg82
     #>
     [CmdletBinding()]
