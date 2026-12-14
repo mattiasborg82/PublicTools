@@ -15,7 +15,7 @@
     "BruteForceProtectionAggressiveness": {"in": [0,1,2]},
     "BruteForceProtectionConfiguredState": 1,
     "BruteForceProtectionExclusions": {"optional": true, "expected": null},
-    "BruteForceProtectionLocalNetworkBlocking": 1,
+    "BruteForceProtectionLocalNetworkBlocking": true,
     "BruteForceProtectionMaxBlockTime": 15,
     "BruteForceProtectionSkipLearningPeriod": false,
     "CheckForSignaturesBeforeRunningScan": true,
