@@ -2,9 +2,9 @@
 .SYNOPSIS
 Audits the local Defender configuration using a local or public GitHub JSON file.
 .EXAMPLE
-.\Test-DefenderBaseline-Full.ps1 -Config .\DefenderBaseline-Full.json -OnlyIssues
+.\Invoke-DefenderBaselineCheck.ps1 -Config .\DefenderBaseline-Full.json -OnlyIssues
 .EXAMPLE
-.\Test-DefenderBaseline-Full.ps1 -Config https://raw.githubusercontent.com/mattiasborg82/PublicTools/refs/heads/main/Defender%20Boys/Defender/Config/Test-DefenderBaseline.json
+.\Invoke-DefenderBaselineCheck.ps1 -Config https://raw.githubusercontent.com/mattiasborg82/PublicTools/refs/heads/main/Defender%20Boys/Defender/Config/Test-DefenderBaseline.json
 .DESCRIPTION
 Checks Microsoft Defender settings against a JSON baseline.
 
@@ -17,6 +17,10 @@ Supported configuration examples:
     "CloudBlockLevel": ">= 2"                # Minimum value
     "AMProductVersion": null                 # Information only
     "ExclusionPath": []                      # Must be empty
+
+Use "in" to accept any listed scalar value. Text ignores case.
+    "ComputerState": {"in":[0,1,2]}
+    "TamperProtectionSource": {"in":["Intune","ATP"]}
 
 Time-based comparisons:
 
@@ -42,7 +46,7 @@ required properties.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory,Position=0)][string]$Config="https://raw.githubusercontent.com/mattiasborg82/PublicTools/refs/heads/main/Defender%20Boys/Defender/Config/Test-DefenderBaseline.json",
+    [Parameter()][string]$Config="https://raw.githubusercontent.com/mattiasborg82/PublicTools/refs/heads/main/Defender%20Boys/Defender/Config/Test-DefenderBaseline.json",
     [switch]$OnlyIssues
 )
 $ErrorActionPreference = 'Stop'
@@ -74,6 +78,28 @@ function Test-BaselineValue($Value,$Rule) {
     $unit = ''
     $target = $Rule
     if ($Rule -is [pscustomobject]) {
+        if ($Rule.PSObject.Properties['in']) {
+            $allowed = $Rule.'in'
+            if (@($Rule.PSObject.Properties.Name).Count -ne 1 -or
+                $allowed -isnot [array] -or $allowed.Count -eq 0) {
+                throw 'Use "in" alone with a non-empty JSON array.'
+            }
+            if ($Value -is [array]) { throw 'The "in" operator expects a single property value.' }
+            $found = $false
+            foreach ($item in $allowed) {
+                if ($null -eq $item -or $item -is [array] -or $item -is [pscustomobject]) {
+                    throw 'Each "in" option must be a string, number or boolean.'
+                }
+                if ($item -is [string]) {
+                    if ([string]$Value -ieq $item) { $found = $true }
+                } elseif ($item -is [bool]) {
+                    if ($Value -is [bool] -and $Value -eq $item) { $found = $true }
+                } elseif ($Value -isnot [bool] -and $Value -isnot [string]) {
+                    if ((ConvertTo-BaselineNumber $Value) -eq $item) { $found = $true }
+                }
+            }
+            return $found
+        }
         foreach ($key in $Rule.PSObject.Properties.Name) {
             if ($key -notin 'unit','expected','min') { throw "Unknown rule field: $key" }
         }
@@ -165,6 +191,8 @@ foreach ($section in $policy.PSObject.Properties) {
             if ($null -eq $expected) {
                 $label = $null
                 $status = 'Info'
+            } elseif ($expected -is [pscustomobject] -and $expected.PSObject.Properties['in']) {
+                $label = 'in ' + (ConvertTo-Json -InputObject $expected.'in' -Compress)
             } elseif ($expected -is [pscustomobject]) {
                 $unitName = $expected.unit
                 if ($unitName -eq 'age' -and $value -is [datetime]) {
