@@ -1,0 +1,55 @@
+// Defender Boys 2026
+// Finds rare DLLs loaded by explorer.exe and flags radcui.dll outside the usual Windows system directories.
+// Please note, missing image-load telemetry can make DLLs appear rare. Missing SHA-1 limits rarity checks to the path.
+let lookback = 3d;
+let prevalenceWindow = 30d;
+let rareMaxDevices = 3;
+let ProcessToMonitor = "explorer.exe";
+let Loads =
+    DeviceImageLoadEvents
+    | where Timestamp >= ago(prevalenceWindow)
+    | where InitiatingProcessFileName contains ProcessToMonitor
+    | where FileName endswith ".dll" and isnotempty(FolderPath)
+    | project Timestamp, DeviceId, DeviceName,
+              DLL = tolower(FileName),
+              RawPath = tolower(trim_end(@"\\+", FolderPath)),
+              DLLSHA1 = tolower(SHA1), SHA256,
+              ExplorerAccount = coalesce(InitiatingProcessAccountUpn, InitiatingProcessAccountName),
+              ExplorerPID = InitiatingProcessId,
+              ExplorerStartTime = InitiatingProcessCreationTime
+    | extend DLLPath = iff(RawPath endswith strcat(@"\", DLL),
+                          RawPath, strcat(RawPath, @"\", DLL))
+    | extend ProfileRelativePath = extract(@"^[a-z]:\\users\\[^\\]+\\(.+)$", 1, DLLPath)
+    | extend NormalizedPath = iff(isnotempty(ProfileRelativePath),
+                                  strcat(@"%userprofile%\", ProfileRelativePath), DLLPath),
+             RadcuiOutsideSystemDirs = DLL == "radcui.dll"
+                 and not(DLLPath matches regex @"^[a-z]:\\windows\\(?:system32|syswow64)\\radcui\.dll$");
+let PathPrevalence =
+    Loads
+    | summarize DevicesWithPath = dcount(DeviceId) by NormalizedPath;
+let HashPrevalence =
+    Loads
+    | where isnotempty(DLLSHA1)
+    | summarize DevicesWithSHA1 = dcount(DeviceId) by DLLSHA1;
+Loads
+| where Timestamp >= ago(lookback)
+| summarize FirstLoadInLookback = min(Timestamp),
+            LoadEvents = count(),
+            LoadedPaths = make_set(DLLPath, 20),
+            ExplorerAccounts = make_set_if(ExplorerAccount, isnotempty(ExplorerAccount), 20),
+            SHA256s = make_set_if(SHA256, isnotempty(SHA256), 10),
+            arg_max(Timestamp, DeviceName, DLLPath, ExplorerPID, ExplorerStartTime,
+                    RadcuiOutsideSystemDirs)
+    by DeviceId, DLL, NormalizedPath, DLLSHA1
+| join kind=inner PathPrevalence on NormalizedPath
+| join kind=leftouter HashPrevalence on DLLSHA1
+| extend Rare = DevicesWithPath <= rareMaxDevices
+             or (isnotnull(DevicesWithSHA1) and DevicesWithSHA1 <= rareMaxDevices)
+| where Rare or RadcuiOutsideSystemDirs
+| project LastLoad = Timestamp, FirstLoadInLookback, DeviceName, DLL, DLLPath,
+          Rare, DevicesWithPath, DevicesWithSHA1, RadcuiOutsideSystemDirs,
+          LoadEvents, DLLSHA1, SHA256s, ExplorerAccounts, ExplorerPID,
+          TimeAfterExplorerStart = Timestamp - ExplorerStartTime,
+          LoadedPaths, NormalizedPath, DeviceId
+| order by RadcuiOutsideSystemDirs desc, DevicesWithSHA1 asc nulls last,
+           DevicesWithPath asc, LastLoad desc

@@ -1,0 +1,271 @@
+// DEFENDER BOYS 2026
+// Abnormal Administrator Login Time - Hybrid Behavioral Detection
+//
+// Detects unusual successful interactive administrator logons to servers.
+let Lookback = 30d;
+let DetectionWindow = 1d;
+let StartTime = bin(ago(Lookback), 1h);
+let EndTime = bin(now(), 1h) + 1h;
+let TestPoints = 24;
+let AnomalyThreshold = 1.5;
+let MinBaselineLogons = 10;
+let MinBaselineDays = 5;
+let RareHourPct = 5.0;
+let RareWeekdayHourPct = 2.0;
+let Servers =
+    DeviceInfo
+    | where Timestamp >= StartTime
+    | summarize arg_max(Timestamp, DeviceType, OSPlatform, DeviceName) by DeviceId
+    | where DeviceType =~ "Server"
+        or OSPlatform startswith "WindowsServer"
+    | project DeviceId;
+let AdminLogons =
+    DeviceLogonEvents
+    | where Timestamp between (StartTime .. EndTime)
+    | where ActionType == "LogonSuccess"
+    | where LogonType in~ ("Interactive", "RemoteInteractive")
+    | where IsLocalAdmin == true
+    | join kind=inner Servers on DeviceId
+    | extend UserKey = iff(
+        isnotempty(AccountSid),
+        AccountSid,
+        strcat(AccountDomain, "\\", AccountName)
+    )
+    | extend
+        LoginHour = datetime_part("Hour", Timestamp),
+        LoginDayOfWeek = dayofweek(Timestamp),
+        TimeBucket = bin(Timestamp, 1h)
+    | project
+        Timestamp,
+        TimeBucket,
+        DeviceId,
+        DeviceName,
+        UserKey,
+        AccountDomain,
+        AccountName,
+        AccountSid,
+        LoginHour,
+        LoginDayOfWeek,
+        LogonType,
+        RemoteDeviceName,
+        RemoteIP,
+        RemoteIPType,
+        Protocol;
+let BaselineTotals =
+    AdminLogons
+    | where Timestamp < ago(DetectionWindow)
+    | summarize
+        BaselineLogons = count(),
+        BaselineDays = dcount(startofday(Timestamp))
+        by UserKey;
+let HourBaseline =
+    AdminLogons
+    | where Timestamp < ago(DetectionWindow)
+    | summarize
+        HistoricalHourLogons = count(),
+        HistoricalHourDays = dcount(startofday(Timestamp))
+        by UserKey, LoginHour;
+let WeekdayHourBaseline =
+    AdminLogons
+    | where Timestamp < ago(DetectionWindow)
+    | summarize
+        HistoricalWeekdayHourLogons = count(),
+        HistoricalWeekdayHourDays = dcount(startofday(Timestamp))
+        by UserKey, LoginDayOfWeek, LoginHour;
+let DeviceBaseline =
+    AdminLogons
+    | where Timestamp < ago(DetectionWindow)
+    | summarize
+        HistoricalDeviceLogons = count(),
+        HistoricalDeviceDays = dcount(startofday(Timestamp))
+        by UserKey, DeviceId;
+let IPBaseline =
+    AdminLogons
+    | where Timestamp < ago(DetectionWindow)
+    | where isnotempty(RemoteIP)
+    | summarize
+        HistoricalIPLogons = count(),
+        HistoricalIPDays = dcount(startofday(Timestamp))
+        by UserKey, RemoteIP;
+let TimeSeriesAnomalies =
+    AdminLogons
+    | make-series
+        LogonCount = count()
+            default = 0
+            on Timestamp
+            from StartTime
+            to EndTime
+            step 1h
+            by UserKey
+    | extend
+        (AnomalyFlag, AnomalyScore, ExpectedLogons) =
+            series_decompose_anomalies(
+                LogonCount,
+                AnomalyThreshold,
+                168,
+                "avg",
+                TestPoints,
+                "ctukey"
+            )
+    | mv-expand
+        Timestamp to typeof(datetime),
+        LogonCount to typeof(long),
+        AnomalyFlag to typeof(long),
+        AnomalyScore to typeof(real),
+        ExpectedLogons to typeof(real)
+    | where Timestamp >= ago(DetectionWindow)
+    | where LogonCount > 0
+    | project
+        UserKey,
+        TimeBucket = Timestamp,
+        LogonCount,
+        AnomalyFlag,
+        AnomalyScore,
+        ExpectedLogons;
+let RecentLogons =
+    AdminLogons
+    | where Timestamp >= ago(DetectionWindow)
+    | join kind=inner BaselineTotals on UserKey
+    | where BaselineLogons >= MinBaselineLogons
+    | where BaselineDays >= MinBaselineDays
+    // Historical login-hour behavior
+    | join kind=leftouter HourBaseline on UserKey, LoginHour
+    | extend
+        HistoricalHourLogons = coalesce(HistoricalHourLogons, 0),
+        HistoricalHourDays = coalesce(HistoricalHourDays, 0)
+    | extend
+        HistoricalHourPct =
+            round(
+                100.0 * todouble(HistoricalHourLogons)
+                / todouble(BaselineLogons),
+                2
+            )
+    | join kind=leftouter WeekdayHourBaseline
+        on UserKey, LoginDayOfWeek, LoginHour
+    | extend
+        HistoricalWeekdayHourLogons =
+            coalesce(HistoricalWeekdayHourLogons, 0),
+        HistoricalWeekdayHourDays =
+            coalesce(HistoricalWeekdayHourDays, 0)
+    | extend
+        HistoricalWeekdayHourPct =
+            round(
+                100.0 * todouble(HistoricalWeekdayHourLogons)
+                / todouble(BaselineLogons),
+                2
+            )
+    | join kind=leftouter DeviceBaseline on UserKey, DeviceId
+    | extend
+        HistoricalDeviceLogons = coalesce(HistoricalDeviceLogons, 0),
+        HistoricalDeviceDays = coalesce(HistoricalDeviceDays, 0),
+        IsNewDevice = HistoricalDeviceLogons == 0
+    | join kind=leftouter IPBaseline on UserKey, RemoteIP
+    | extend
+        HistoricalIPLogons = coalesce(HistoricalIPLogons, 0),
+        HistoricalIPDays = coalesce(HistoricalIPDays, 0),
+        IsNewRemoteIP =
+            isnotempty(RemoteIP)
+            and HistoricalIPLogons == 0
+    | extend
+        IsNeverSeenHour = HistoricalHourLogons == 0,
+        IsRareHour = HistoricalHourPct <= RareHourPct,
+        IsNeverSeenWeekdayHour = HistoricalWeekdayHourLogons == 0,
+        IsRareWeekdayHour =
+            HistoricalWeekdayHourPct <= RareWeekdayHourPct;
+RecentLogons
+| join kind=leftouter TimeSeriesAnomalies on UserKey, TimeBucket
+| where
+    AnomalyFlag == 1
+    or IsNeverSeenHour
+    or IsNeverSeenWeekdayHour
+    or IsRareHour
+    or IsRareWeekdayHour
+| extend Reasons = pack_array(
+    iff(AnomalyFlag == 1,
+        strcat(
+            "Time-series anomaly (score ",
+            tostring(round(AnomalyScore, 2)),
+            ")"
+        ),
+        ""),
+    iff(IsNeverSeenHour,
+        strcat(
+            "Never previously seen at hour ",
+            tostring(LoginHour)
+        ),
+        ""),
+    iff(
+        not(IsNeverSeenHour) and IsRareHour,
+        strcat(
+            "Rare login hour (",
+            tostring(HistoricalHourPct),
+            "%)"
+        ),
+        ""),
+    iff(IsNeverSeenWeekdayHour,
+        "Never previously seen at this weekday/hour",
+        ""),
+    iff(
+        not(IsNeverSeenWeekdayHour) and IsRareWeekdayHour,
+        strcat(
+            "Rare weekday/hour combination (",
+            tostring(HistoricalWeekdayHourPct),
+            "%)"
+        ),
+        ""),
+    iff(IsNewDevice,
+        "First observed login to this server",
+        ""),
+    iff(IsNewRemoteIP,
+        "First observed source IP",
+        "")
+)
+| mv-apply Reason = Reasons to typeof(string) on
+(
+    where isnotempty(Reason)
+    | summarize Reasons = make_list(Reason)
+)
+| extend HybridScore =
+      iff(AnomalyFlag == 1, 35, 0)
+    + iff(AnomalyScore >= 3.0, 15, 0)
+    + iff(IsNeverSeenHour, 20, 0)
+    + iff(not(IsNeverSeenHour) and IsRareHour, 10, 0)
+    + iff(IsNeverSeenWeekdayHour, 15, 0)
+    + iff(not(IsNeverSeenWeekdayHour) and IsRareWeekdayHour, 5, 0)
+    + iff(IsNewDevice, 5, 0)
+    + iff(IsNewRemoteIP, 10, 0)
+| extend HybridScore = iff(HybridScore > 100, 100, HybridScore)
+| project
+    Timestamp,
+    HybridScore,
+    Reasons,
+    AccountDomain,
+    AccountName,
+    AccountSid,
+    DeviceName,
+    LogonType,
+    LoginHour,
+    LoginDayOfWeek,
+    LogonCount,
+    ExpectedLogons = round(ExpectedLogons, 2),
+    AnomalyFlag,
+    AnomalyScore = round(AnomalyScore, 2),
+    HistoricalHourLogons,
+    HistoricalHourPct,
+    HistoricalHourDays,
+    HistoricalWeekdayHourLogons,
+    HistoricalWeekdayHourPct,
+    HistoricalWeekdayHourDays,
+    BaselineLogons,
+    BaselineDays,
+    IsNewDevice,
+    HistoricalDeviceLogons,
+    HistoricalDeviceDays,
+    RemoteDeviceName,
+    RemoteIP,
+    RemoteIPType,
+    IsNewRemoteIP,
+    HistoricalIPLogons,
+    HistoricalIPDays,
+    Protocol
+| order by HybridScore desc, Timestamp desc

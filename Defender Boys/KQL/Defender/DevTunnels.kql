@@ -1,0 +1,19 @@
+// Defender Boys 2026
+// Find potential dev tunnel proxies
+let TunnelHost = "devtunnels.ms";
+DeviceNetworkEvents
+//| where Timestamp > ago(7d)
+| where RemoteUrl contains TunnelHost
+| extend Host = tostring(parse_url(
+    iff(RemoteUrl contains "://", RemoteUrl, strcat("https://", RemoteUrl))
+).Host)
+| where Host has TunnelHost
+| project Timestamp, DeviceName, DeviceId, ActionType,
+          LocalIP, RemoteIP, RemotePort, RemoteUrl,
+          Account = InitiatingProcessAccountName,
+          Process = InitiatingProcessFileName,
+          Parent = InitiatingProcessParentFileName,
+          CommandLine = InitiatingProcessCommandLine,
+          PID = InitiatingProcessId,
+          ProcessStart = InitiatingProcessCreationTime
+| order by Timestamp asc

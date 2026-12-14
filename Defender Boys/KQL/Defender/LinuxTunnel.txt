@@ -1,0 +1,51 @@
+// Defender Boys2026 - Potential Linux tunneling or port forwarding via an SSH option
+let Lookback = 7d;
+let InventoryLookback = 30d;
+let SshKeywordPattern =
+    @"(?i)(ProxyCommand|LocalForward|RemoteForward|DynamicForward|Tunnel|GatewayPorts|ExitOnForwardFailure|ProxyJump)";
+// Approximate Linux argv from Defender's command-line string.
+// Keep quoted text and escaped spaces together.
+let ArgumentPattern = @"((?:[^\s'""\\]+|\\[\s\S]|'[^']*'|""(?:[^""\\]|\\[\s\S])*"")+)";
+let ProxmoxParentArgs = dynamic([
+    "/usr/bin/pvedaemon", "'/usr/bin/pvedaemon'", "\"/usr/bin/pvedaemon\""
+]);
+let LinuxDevices =
+    DeviceInfo
+    | where Timestamp >= ago(InventoryLookback)
+    | where isnotempty(OSPlatform)
+    | summarize arg_max(Timestamp, OSPlatform, OSDistribution) by DeviceId
+    | where OSPlatform =~ "Linux"
+    | project DeviceId, OSPlatform, OSDistribution;
+DeviceProcessEvents
+| where Timestamp >= ago(Lookback)
+| where ActionType == "ProcessCreated"
+| where FileName in ("ssh", "sshd")
+| where ProcessCommandLine contains_cs "-o"
+| where ProcessCommandLine matches regex SshKeywordPattern
+| where ProcessCommandLine !contains_cs "ansible"
+| where InitiatingProcessCommandLine !in ("pvedaemon", "pve-ha-lrm")
+| join kind=inner (LinuxDevices) on DeviceId
+// Exclude Proxmox when the parent command line contains the exact path argument.
+| extend ParentArguments = coalesce(
+    extract_all(ArgumentPattern, InitiatingProcessCommandLine), dynamic([]))
+| where array_length(set_intersect(ParentArguments, ProxmoxParentArgs)) == 0
+// Apply the working-directory exclusion only when that value is available.
+| extend EventDetails = parse_json(AdditionalFields)
+| extend WorkingDirectory = coalesce(
+    tostring(column_ifexists("ProcessWorkingDirectory", "")),
+    tostring(column_ifexists("WorkingDirectory", "")),
+    tostring(EventDetails.WorkingDirectory),
+    tostring(EventDetails.CurrentWorkingDirectory))
+| where WorkingDirectory !contains_cs "ansible"
+| extend Arguments = extract_all(ArgumentPattern, ProcessCommandLine)
+| mv-apply Argument = Arguments to typeof(string) on (
+    where trim(@"['""]+", Argument) startswith_cs "-o"
+    | summarize MatchedOArguments = make_set(Argument, 32)
+)
+| where array_length(MatchedOArguments) > 0
+| extend MatchedKeywords = extract_all(SshKeywordPattern, ProcessCommandLine)
+| project Timestamp, DeviceId, DeviceName, ReportId, OSPlatform, OSDistribution,
+          AccountName, FileName, FolderPath, ProcessId, ProcessCommandLine,
+          MatchedOArguments, MatchedKeywords, WorkingDirectory,
+          InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp descw

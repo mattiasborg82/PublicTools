@@ -1,0 +1,135 @@
+// Defender Boys - ClickFix via RunMRU
+let Lookback = 30d;
+let MinScore = 3;
+let LongCommand = 120;
+let VeryLongCommand = 200;
+DeviceRegistryEvents
+| where Timestamp >= ago(Lookback)
+| where RegistryKey endswith @"\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
+| where RegistryValueName !~ "MRUList" and isnotempty(RegistryValueData)
+| extend Command = trim_end(@"\\1$", trim(@"[\s\x00]+", RegistryValueData))
+| where isnotempty(Command)
+| extend Cmd = tolower(Command), CommandLength = strlen(Command)
+| extend
+    HasMshta = Cmd matches regex @"(?:^|[\s""'\\&|();=])mshta(?:\.exe)?(?:$|[\s""'&|();,])",
+    HasLauncher = Cmd matches regex @"(?:^|[\s""'\\&|();=])(?:powershell|pwsh|cmd|wmic|wscript|cscript|rundll32|regsvr32|msiexec|wsl|bash)(?:\.exe)?(?:$|[\s""'&|();,])"
+        or Cmd contains "%comspec%",
+    HasTransferTool = Cmd matches regex @"(?:^|[\s""'\\&|();=])(?:curl|wget|certutil|bitsadmin)(?:\.exe)?(?:$|[\s""'&|();,])",
+    HasRemote = Cmd matches regex @"(?:https?|ftp)://|(?:^|[\s""'])\\\\[^\\\s""']+\\",
+    HasScriptOrInstaller = Cmd matches regex @"\.(?:hta|ps1|bat|cmd|vbs|vbe|js|jse|wsf|wsh|sct|dll|msi|lnk)(?:$|[\s""'?&#,;|])",
+    HasRemoteExe = Cmd matches regex @"(?:https?://|\\\\)[^\s""']+\.exe(?:$|[\s""'?&#,;|])",
+    HasWritablePath = Cmd matches regex @"%(?:temp|tmp|appdata|localappdata|userprofile|public)%|\\(?:appdata|downloads|temp|users\\public)\\",
+    HasFetchOrEval = Cmd has_any ("invoke-webrequest", "invoke-restmethod", "invoke-expression", "downloadstring", "downloadfile", "frombase64string", "start-bitstransfer")
+        or Cmd matches regex @"(?:^|[\s(&;|=])(?:iwr|irm|iex)(?:$|[\s(;|])",
+    HasHidingOrEncoding = Cmd matches regex @"(?:^|\s)-(?:e|en|enc|encodedcommand)\s+[""']?[a-z0-9+/]{8,}|(?:^|\s)-(?:w|windowstyle)\s+[""']?(?:hidden|1)\b|(?:^|\s)-(?:ep|exec|executionpolicy)\s+[""']?bypass\b",
+    HasSpecialExecution = Cmd matches regex @"(?:javascript|vbscript):|\bprocess\s+call\s+create\b|\bdavwwwroot\b",
+    HasChain = Cmd contains "&&" or Cmd contains "||" or Cmd contains "|"
+| extend
+    Launcher = HasMshta or HasLauncher or HasTransferTool,
+    ScriptLocation = HasRemoteExe or (HasScriptOrInstaller and (HasRemote or HasWritablePath or HasLauncher)),
+    ChainedExecution = HasChain and (HasMshta or HasLauncher or HasTransferTool),
+    LengthPoints = case(CommandLength >= VeryLongCommand, 2, CommandLength >= LongCommand, 1, 0)
+| extend Score =
+      case(HasMshta, 4, Launcher, 2, 0)
+    + iff(HasRemote, 2, 0)
+    + iff(HasFetchOrEval, 3, 0)
+    + iff(HasHidingOrEncoding, 3, 0)
+    + iff(HasSpecialExecution, 3, 0)
+    + iff(ScriptLocation, 1, 0)
+    + iff(ChainedExecution, 1, 0)
+    + LengthPoints
+| where Score >= MinScore
+| extend Reasons = trim_end(@";\s*$", strcat(
+    case(HasMshta, "MSHTA; ", HasLauncher, "Command or script launcher; ", HasTransferTool, "Transfer utility; ", ""),
+    iff(HasRemote, "URL or UNC path; ", ""),
+    iff(HasFetchOrEval, "Download, decode, or evaluation syntax; ", ""),
+    iff(HasHidingOrEncoding, "Hidden window, policy bypass, or encoded command; ", ""),
+    iff(HasSpecialExecution, "Script protocol, WMI process creation, or WebDAV; ", ""),
+    iff(ScriptLocation, "Script, installer, DLL, or remote executable; ", ""),
+    iff(ChainedExecution, "Shell pipeline or command chain; ", ""),
+    iff(LengthPoints > 0, "Long command; ", "")
+))
+| project Timestamp, DeviceId, DeviceName, ReportId, ActionType, Score, Reasons,
+          CommandLength, Command, InitiatingProcessFileName,
+          InitiatingProcessAccountUpn, InitiatingProcessAccountSid,
+          RegistryKey, RegistryValueName, RegistryValueData, PreviousRegistryValueData
+| order by Score desc, Timestamp desc
+
+
+
+// Defender Boys - ClickFix via RunMRU and previous network events
+let Lookback = 30d;
+let MinScore = 3;
+let LongCommand = 120;
+let VeryLongCommand = 200;
+DeviceRegistryEvents
+| where Timestamp >= ago(Lookback)
+| where RegistryKey endswith @"\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
+| where RegistryValueName !~ "MRUList" and isnotempty(RegistryValueData)
+| extend Command = trim_end(@"\\1$", trim(@"[\s\x00]+", RegistryValueData))
+| where isnotempty(Command)
+| extend Cmd = tolower(Command), CommandLength = strlen(Command)
+| extend
+    HasMshta = Cmd matches regex @"(?:^|[\s""'\\&|();=])mshta(?:\.exe)?(?:$|[\s""'&|();,])",
+    HasLauncher = Cmd matches regex @"(?:^|[\s""'\\&|();=])(?:powershell|pwsh|cmd|wmic|wscript|cscript|rundll32|regsvr32|msiexec|wsl|bash)(?:\.exe)?(?:$|[\s""'&|();,])"
+        or Cmd contains "%comspec%",
+    HasTransferTool = Cmd matches regex @"(?:^|[\s""'\\&|();=])(?:curl|wget|certutil|bitsadmin)(?:\.exe)?(?:$|[\s""'&|();,])",
+    HasRemote = Cmd matches regex @"(?:https?|ftp)://|(?:^|[\s""'])\\\\[^\\\s""']+\\",
+    HasScriptOrInstaller = Cmd matches regex @"\.(?:hta|ps1|bat|cmd|vbs|vbe|js|jse|wsf|wsh|sct|dll|msi|lnk)(?:$|[\s""'?&#,;|])",
+    HasRemoteExe = Cmd matches regex @"(?:https?://|\\\\)[^\s""']+\.exe(?:$|[\s""'?&#,;|])",
+    HasWritablePath = Cmd matches regex @"%(?:temp|tmp|appdata|localappdata|userprofile|public)%|\\(?:appdata|downloads|temp|users\\public)\\",
+    HasFetchOrEval = Cmd has_any ("invoke-webrequest", "invoke-restmethod", "invoke-expression", "downloadstring", "downloadfile", "frombase64string", "start-bitstransfer")
+        or Cmd matches regex @"(?:^|[\s(&;|=])(?:iwr|irm|iex)(?:$|[\s(;|])",
+    HasHidingOrEncoding = Cmd matches regex @"(?:^|\s)-(?:e|en|enc|encodedcommand)\s+[""']?[a-z0-9+/]{8,}|(?:^|\s)-(?:w|windowstyle)\s+[""']?(?:hidden|1)\b|(?:^|\s)-(?:ep|exec|executionpolicy)\s+[""']?bypass\b",
+    HasSpecialExecution = Cmd matches regex @"(?:javascript|vbscript):|\bprocess\s+call\s+create\b|\bdavwwwroot\b",
+    HasChain = Cmd contains "&&" or Cmd contains "||" or Cmd contains "|"
+| extend
+    Launcher = HasMshta or HasLauncher or HasTransferTool,
+    ScriptLocation = HasRemoteExe or (HasScriptOrInstaller and (HasRemote or HasWritablePath or HasLauncher)),
+    ChainedExecution = HasChain and (HasMshta or HasLauncher or HasTransferTool),
+    LengthPoints = case(CommandLength >= VeryLongCommand, 2, CommandLength >= LongCommand, 1, 0)
+| extend Score =
+      case(HasMshta, 4, Launcher, 2, 0)
+    + iff(HasRemote, 2, 0)
+    + iff(HasFetchOrEval, 3, 0)
+    + iff(HasHidingOrEncoding, 3, 0)
+    + iff(HasSpecialExecution, 3, 0)
+    + iff(ScriptLocation, 1, 0)
+    + iff(ChainedExecution, 1, 0)
+    + LengthPoints
+| where Score >= MinScore
+| extend Reasons = trim_end(@";\s*$", strcat(
+    case(HasMshta, "MSHTA; ", HasLauncher, "Command or script launcher; ", HasTransferTool, "Transfer utility; ", ""),
+    iff(HasRemote, "URL or UNC path; ", ""),
+    iff(HasFetchOrEval, "Download, decode, or evaluation syntax; ", ""),
+    iff(HasHidingOrEncoding, "Hidden window, policy bypass, or encoded command; ", ""),
+    iff(HasSpecialExecution, "Script protocol, WMI process creation, or WebDAV; ", ""),
+    iff(ScriptLocation, "Script, installer, DLL, or remote executable; ", ""),
+    iff(ChainedExecution, "Shell pipeline or command chain; ", ""),
+    iff(LengthPoints > 0, "Long command; ", "")
+))
+| project Timestamp, DeviceId, DeviceName, ReportId, ActionType, Score, Reasons,
+          CommandLength, Command, InitiatingProcessFileName,
+          InitiatingProcessAccountUpn, InitiatingProcessAccountSid,
+          RegistryKey, RegistryValueName, RegistryValueData, PreviousRegistryValueData
+| order by Score desc, Timestamp desc
+| mv-expand TimeBucket = range(bin(Timestamp - 2m, 1m), bin(Timestamp, 1m), 1m) to typeof(datetime)
+| join kind=inner (
+    DeviceNetworkEvents
+    | where Timestamp >= ago(Lookback + 2m)
+    | where isnotempty(RemoteUrl)
+    | project DeviceId, TimeBucket = bin(Timestamp, 1m),
+              NetworkTimestamp = Timestamp, NetworkReportId = ReportId,
+              RemoteUrl, RemoteIP, RemotePort,
+              NetworkProcess = InitiatingProcessFileName,
+              NetworkAccountUpn = InitiatingProcessAccountUpn,
+              NetworkAction = ActionType
+) on DeviceId, TimeBucket
+| where NetworkTimestamp >= Timestamp - 2m and NetworkTimestamp < Timestamp
+| extend SecondsBeforeRun = round((Timestamp - NetworkTimestamp) / 1s, 3)
+| project Timestamp, DeviceName, DeviceId, ReportId, Score, Reasons,
+          RunAccountUpn = InitiatingProcessAccountUpn,
+          RegistryValueData, Command,
+          NetworkTimestamp, SecondsBeforeRun, RemoteUrl, RemoteIP, RemotePort,
+          NetworkProcess, NetworkAccountUpn, NetworkAction, NetworkReportId
+| order by DeviceName asc, Timestamp desc, ReportId asc, NetworkTimestamp desc

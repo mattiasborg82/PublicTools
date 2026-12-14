@@ -1,0 +1,317 @@
+// Defender Boys | Reverse Tunnel Host and Logon Correlation
+// Finds named tunnel processes, Dev Tunnels network events, and processes that
+// load or interact with the suspect DLLs. Pivots from those signals to logons.
+let StartDate = datetime(2026-11-20 00:00:00);
+let CorrelationWindow = 24h;
+// Leave Users empty to hunt across accounts. Supports name, UPN, SID, or DOMAIN\user.
+let Users = dynamic([]); // Example: ["username", "CORP\\other.user"]
+let TunnelProcesses = dynamic([
+    "wkspbroker.exe", "StatusPruefung.exe", "SystemBrokerProvider.exe",
+    "tunnel", "tunnel.exe", "devtunnel", "devtunnel.exe"
+]);
+// Filename-only matches can be noisy, especially for version.dll.
+let IncludeFilenameMatches = true;
+let DllNames = dynamic(["radcui.dll", "version.dll"]);
+let DllPathContains = @"\Users\";
+// By default, the path requirement applies only to filename matches.
+// Set to true to require the configured path for exact hash matches too.
+let RequirePathForHashMatches = false;
+let SuspectDllSHA256 = "1e2978fe40e15f7b6b9902f792b231d90f98e79361b4deb940dfa66f3c58f694";
+let SuspectDllSHA1 = "ce0b14f40b4016d14d9d3f8b0c89a0a0735a25fc";
+let SignalStart = StartDate - CorrelationWindow;
+//
+let MatchesDllPath = (path:string) {
+    isempty(DllPathContains) or path contains DllPathContains
+};
+let NameKey = (value:string) {
+    trim_end(@"\.+", tolower(trim(@"\s+", value)))
+};
+let IPKey = (value:string) {
+    parse_ipv6(trim(@"\s+", value))
+};
+let IsLoopback = (address:string) {
+    coalesce(ipv6_is_in_any_range(
+        address, dynamic(["::1/128", "::ffff:7f00:0/104"])), false)
+};
+let IsUsableIP = (address:string) {
+    isnotempty(address) and not(coalesce(ipv6_is_in_any_range(address, dynamic([
+        "::/128", "::1/128", "fe80::/10", "ff00::/8",
+        "::ffff:0:0/104", "::ffff:7f00:0/104", "::ffff:a9fe:0/112",
+        "::ffff:e000:0/100", "::ffff:ffff:ffff/128"
+    ])), false))
+};
+let IsHostName = (name:string) {
+    isnotempty(name) and isempty(IPKey(name))
+        and name !in ("localhost", "localhost.localdomain", "ip6-localhost")
+};
+let IsSelectedUser = (name:string, domain:string, upn:string, sid:string) {
+    array_length(Users) == 0 or name in~ (Users) or upn in~ (Users)
+        or sid in~ (Users) or strcat(domain, "\\", name) in~ (Users)
+};
+let GetRelayHost = (url:string) {
+    NameKey(extract(@"^(?:[a-zA-Z][a-zA-Z0-9+.-]*://)?([^/:?#]+)", 1, url))
+};
+let IsRelayDomain = (host:string) {
+    host == "devtunnels.ms" or host endswith ".devtunnels.ms"
+        or host == "rel.tunnels.api.visualstudio.com"
+        or host endswith ".rel.tunnels.api.visualstudio.com"
+};
+let PidStartKey = (pid:long, started:datetime) {
+    iff(pid > 0 and isnotnull(started), strcat("pid:", pid, "@", format_datetime(started, "yyyy-MM-ddTHH:mm:ss.fffffff")), "")
+};
+let PreferredProcessKey = (uid:string, pid:long, started:datetime) {
+    iff(isnotempty(uid), strcat("uid:", uid), PidStartKey(pid, started))
+};
+let ProfileKey = (sha256:string, sha1:string) {
+    case(isnotempty(sha256), strcat("sha256:", tolower(sha256)),
+         isnotempty(sha1), strcat("sha1:", tolower(sha1)), "")
+};
+let DllSignals = materialize(
+    union
+    (
+        DeviceImageLoadEvents
+        | where Timestamp >= SignalStart
+        | where SHA256 =~ SuspectDllSHA256 or SHA1 =~ SuspectDllSHA1
+            or (IncludeFilenameMatches and FileName in~ (DllNames))
+        | extend DllSource = "DeviceImageLoadEvents",
+                 PreviousFileName = "", PreviousFolderPath = ""
+    ),
+    (
+        DeviceFileEvents
+        | where Timestamp >= SignalStart
+        | where SHA256 =~ SuspectDllSHA256 or SHA1 =~ SuspectDllSHA1
+            or (IncludeFilenameMatches and
+                (FileName in~ (DllNames) or PreviousFileName in~ (DllNames)))
+        | extend DllSource = "DeviceFileEvents"
+    )
+    | extend HashMatch = SHA256 =~ SuspectDllSHA256 or SHA1 =~ SuspectDllSHA1,
+             CurrentNameMatch = FileName in~ (DllNames) and MatchesDllPath(FolderPath),
+             PreviousNameMatch = PreviousFileName in~ (DllNames)
+                                 and MatchesDllPath(PreviousFolderPath)
+    | extend HashPathMatch = not(RequirePathForHashMatches)
+                             or MatchesDllPath(FolderPath)
+                             or (isnotempty(PreviousFolderPath)
+                                 and MatchesDllPath(PreviousFolderPath))
+    | where (HashMatch and HashPathMatch)
+        or (IncludeFilenameMatches and (CurrentNameMatch or PreviousNameMatch))
+    | extend DllMatch = case(HashMatch and HashPathMatch, "Exact hash",
+                             CurrentNameMatch, "Filename", "Previous filename")
+    | project SignalTime = Timestamp, ProxyDeviceId = DeviceId, ProxyDevice = DeviceName,
+              ProxyProcess = InitiatingProcessFileName,
+              ProxyProcessPath = InitiatingProcessFolderPath,
+              ProxyCommandLine = InitiatingProcessCommandLine,
+              ProcessUid = InitiatingProcessUniqueId, ProcessPid = InitiatingProcessId,
+              ProcessStart = InitiatingProcessCreationTime,
+              ProcessSHA256 = InitiatingProcessSHA256, ProcessSHA1 = InitiatingProcessSHA1,
+              DllSource, DllTime = Timestamp, DllAction = ActionType, DllMatch,
+              DllName = FileName, DllPath = FolderPath,
+              DllPreviousName = PreviousFileName, DllPreviousPath = PreviousFolderPath,
+              DllSHA256 = SHA256, DllSHA1 = SHA1
+    | extend ProcessInstance = PreferredProcessKey(ProcessUid, ProcessPid, ProcessStart)
+);
+let DllProcessKeys =
+    DllSignals
+    | where isnotempty(ProxyDeviceId) and isnotempty(ProcessInstance)
+    | extend MatchKeys = pack_array(
+        iff(isnotempty(ProcessUid), strcat("uid:", ProcessUid), ""),
+        PidStartKey(ProcessPid, ProcessStart))
+    | mv-expand ProcessMatchKey = MatchKeys to typeof(string)
+    | where isnotempty(ProcessMatchKey)
+    | project-away MatchKeys, SignalTime;
+let DllProcessNetwork =
+    DllProcessKeys
+    | join kind=inner (
+        DeviceNetworkEvents
+        | where Timestamp >= SignalStart
+        | where DeviceId in (DllSignals | where isnotempty(ProcessInstance) | distinct ProxyDeviceId)
+        | extend NetUid = InitiatingProcessUniqueId,
+                 PidKey = PidStartKey(InitiatingProcessId, InitiatingProcessCreationTime)
+        | extend MatchKeys = pack_array(iff(isnotempty(NetUid), strcat("uid:", NetUid), ""), PidKey)
+        | mv-expand ProcessMatchKey = MatchKeys to typeof(string)
+        | where isnotempty(ProcessMatchKey)
+        | project ProxyDeviceId = DeviceId, ProcessMatchKey, NetUid,
+                  SignalTime = Timestamp, SignalAction = ActionType, NetReportId = ReportId,
+                  ProxyLocalIP = LocalIP, RelayHost = GetRelayHost(RemoteUrl), RemoteIP, RemotePort
+    ) on ProxyDeviceId, ProcessMatchKey
+    | where ProcessMatchKey startswith "uid:" or isempty(ProcessUid) or isempty(NetUid)
+    // Keep network events following the load or recorded file interaction.
+    | where SignalTime >= DllTime
+    // Prefer exact DLL evidence when one network event matches several DLL events.
+    | extend EvidenceRank = iff(DllMatch == "Exact hash", DllTime + 36500d, DllTime)
+    | summarize arg_max(EvidenceRank, *) by ProxyDeviceId, SignalTime, NetReportId
+    | extend Signal = "DLL-associated process network activity"
+    | project-away EvidenceRank, ProxyDeviceId1, ProcessMatchKey1, NetUid, NetReportId;
+let ProxySignals = materialize(
+    union kind=outer
+    (
+        DeviceNetworkEvents
+        | where Timestamp >= SignalStart
+        | where InitiatingProcessFileName in~ (TunnelProcesses)
+            or RemoteUrl has "devtunnels" or RemoteUrl has "visualstudio"
+        | extend RelayHost = GetRelayHost(RemoteUrl)
+        | extend IsRelay = IsRelayDomain(RelayHost)
+        | where IsRelay or InitiatingProcessFileName in~ (TunnelProcesses)
+        | project SignalTime = Timestamp, ProxyDeviceId = DeviceId, ProxyDevice = DeviceName,
+                  ProxyLocalIP = LocalIP, SignalAction = ActionType, RelayHost, RemoteIP, RemotePort,
+                  Signal = iff(IsRelay, "Dev Tunnels domain", "Named process network activity"),
+                  ProxyProcess = InitiatingProcessFileName,
+                  ProxyProcessPath = InitiatingProcessFolderPath,
+                  ProxyCommandLine = InitiatingProcessCommandLine,
+                  ProcessSHA256 = InitiatingProcessSHA256, ProcessSHA1 = InitiatingProcessSHA1,
+                  ProcessPid = InitiatingProcessId, ProcessStart = InitiatingProcessCreationTime,
+                  ProcessInstance = PreferredProcessKey(
+                      InitiatingProcessUniqueId, InitiatingProcessId, InitiatingProcessCreationTime)
+    ),
+    (
+        DeviceProcessEvents
+        | where Timestamp >= SignalStart
+        | where ActionType == "ProcessCreated" and FileName in~ (TunnelProcesses)
+        | project SignalTime = Timestamp, ProxyDeviceId = DeviceId, ProxyDevice = DeviceName,
+                  ProxyLocalIP = "", Signal = "Named process execution", SignalAction = ActionType,
+                  ProxyProcess = FileName, ProxyProcessPath = FolderPath,
+                  ProxyCommandLine = ProcessCommandLine, ProcessSHA256 = SHA256, ProcessSHA1 = SHA1,
+                  ProcessPid = ProcessId, ProcessStart = ProcessCreationTime,
+                  ProcessInstance = PreferredProcessKey(ProcessUniqueId, ProcessId, ProcessCreationTime)
+    ),
+    (
+        DllSignals
+        | extend ProxyLocalIP = "", SignalAction = DllAction,
+                 Signal = iff(DllSource == "DeviceImageLoadEvents", "DLL image load", "DLL file activity")
+    ),
+    DllProcessNetwork
+    | project SignalTime, ProxyDeviceId, ProxyDevice, ProxyLocalIP, Signal, SignalAction,
+              RelayHost, RemoteIP, RemotePort, ProxyProcess, ProxyProcessPath, ProxyCommandLine,
+              ProcessInstance, ProcessPid, ProcessStart, ProcessSHA256, ProcessSHA1,
+              DllSource, DllTime, DllAction, DllMatch, DllName, DllPath,
+              DllPreviousName, DllPreviousPath, DllSHA256, DllSHA1
+);
+let ProxyKeys =
+    ProxySignals
+    | extend ProxyName = NameKey(ProxyDevice), LocalAddress = IPKey(ProxyLocalIP)
+    | extend Keys = pack_array(
+        iff(isnotempty(ProxyDeviceId), strcat("id:", ProxyDeviceId), ""),
+        iff(IsHostName(ProxyName), strcat("name:", ProxyName), ""),
+        iff(IsUsableIP(LocalAddress), strcat("ip:", LocalAddress), ""))
+    | mv-expand MatchKey = Keys to typeof(string)
+    | where isnotempty(MatchKey)
+    | project-away Keys, ProxyName, LocalAddress;
+let LogonMatches =
+    union
+    (
+        DeviceLogonEvents
+        | where Timestamp >= StartDate and ActionType in~ ("LogonSuccess", "LogonFailed")
+        | where IsSelectedUser(AccountName, AccountDomain, "", AccountSid)
+        | project Timestamp, LogSource = "DeviceLogonEvents",
+                  AccountName, AccountDomain, AccountUpn = "", AccountSid,
+                  ActionType, LogonType, Protocol, FailureReason,
+                  SourceDevice = RemoteDeviceName, SourceIP = RemoteIP,
+                  TargetDevice = DeviceName, TargetDeviceId = DeviceId,
+                  AuthDestination = "", LogonReportId = tostring(ReportId)
+    ),
+    (
+        IdentityLogonEvents
+        | where Timestamp >= StartDate and ActionType in~ ("LogonSuccess", "LogonFailed")
+        | where IsSelectedUser(AccountName, AccountDomain, AccountUpn, AccountSid)
+        | project Timestamp, LogSource = "IdentityLogonEvents",
+                  AccountName, AccountDomain, AccountUpn, AccountSid,
+                  ActionType, LogonType, Protocol, FailureReason,
+                  SourceDevice = DeviceName, SourceIP = IPAddress,
+                  TargetDevice = TargetDeviceName, TargetDeviceId = "",
+                  AuthDestination = DestinationDeviceName, LogonReportId = tostring(ReportId)
+    )
+    | extend SourceAddress = coalesce(IPKey(SourceIP), IPKey(SourceDevice)),
+             SourceName = NameKey(SourceDevice), TargetName = NameKey(TargetDevice)
+    | extend Loopback = IsLoopback(SourceAddress)
+    // For loopback logons, match against the target device instead of the source.
+    | extend Keys = pack_array(
+        iff(not(Loopback) and IsHostName(SourceName), strcat("name:", SourceName), ""),
+        iff(IsUsableIP(SourceAddress), strcat("ip:", SourceAddress), ""),
+        iff(Loopback and isnotempty(TargetDeviceId), strcat("id:", TargetDeviceId), ""),
+        iff(Loopback and LogSource == "IdentityLogonEvents" and IsHostName(TargetName),
+            strcat("name:", TargetName), ""))
+    | mv-expand MatchKey = Keys to typeof(string)
+    | where isnotempty(MatchKey)
+    | join kind=inner (ProxyKeys) on MatchKey
+    | where SignalTime between ((Timestamp - CorrelationWindow) .. Timestamp)
+    | extend MatchMethod = case(
+        Loopback and MatchKey startswith "id:", "Loopback on proxy device ID",
+        Loopback, "Loopback on proxy target name",
+        MatchKey startswith "ip:", "Source IP matches proxy LocalIP",
+        "Source hostname matches proxy")
+    | summarize arg_max(SignalTime, *) by Timestamp, LogSource, LogonReportId,
+        AccountName, AccountDomain, TargetDevice, SourceDevice, SourceIP,
+        ProxyDeviceId, ProxyDevice, MatchMethod, Signal
+    | extend ResultType = "Correlated logon", SignalAge = Timestamp - SignalTime;
+let Discovery =
+    ProxySignals
+    | summarize SignalCount = count(), FirstSignal = min(SignalTime),
+                ProxyLocalIPs = make_set_if(ProxyLocalIP, isnotempty(ProxyLocalIP), 20),
+                arg_max(SignalTime, *)
+        by ProxyDeviceId, ProxyDevice, Signal, ProxyProcess, ProcessInstance, DllMatch, DllName
+    | extend Timestamp = SignalTime, ResultType = "Proxy discovery";
+let Diagnostics =
+    ProxySignals
+    | summarize SignalCount = count(), FirstSignal = min(SignalTime), SignalTime = max(SignalTime)
+    | extend Timestamp = now(), ResultType = "Summary",
+             Signal = iff(SignalCount == 0, "No matching process, relay, or DLL telemetry",
+                          "Process, relay, or DLL telemetry found");
+let ProfileInputs = materialize(
+    union
+    (
+        ProxySignals
+        | project SHA256 = tolower(iff(isempty(DllSHA256) and DllSHA1 =~ SuspectDllSHA1,
+                                      SuspectDllSHA256, DllSHA256)),
+                  SHA1 = tolower(DllSHA1), Priority = iff(DllMatch == "Exact hash", 2, 0)
+    ),
+    (
+        ProxySignals
+        | project SHA256 = tolower(ProcessSHA256), SHA1 = tolower(ProcessSHA1), Priority = 1
+    )
+    | extend HashKey = ProfileKey(SHA256, SHA1)
+    | where isnotempty(HashKey)
+    | summarize arg_max(Priority, SHA256, SHA1) by HashKey
+);
+let Profiles = materialize(
+    union
+    (
+        ProfileInputs
+        | where isnotempty(SHA256)
+        | top 1000 by Priority desc
+        | project HashKey, SHA256
+        | invoke FileProfile("SHA256", 1000)
+    ),
+    (
+        ProfileInputs
+        | where isempty(SHA256)
+        | top 1000 by Priority desc
+        | project HashKey, SHA1
+        | invoke FileProfile("SHA1", 1000)
+    )
+    | project HashKey, Signing = bag_pack(
+        "Signer", Signer, "Issuer", Issuer, "SignerHash", SignerHash,
+        "SignatureState", SignatureState, "IsCertificateValid", IsCertificateValid,
+        "IsRootSignerMicrosoft", IsRootSignerMicrosoft,
+        "ProfileAvailability", ProfileAvailability)
+);
+union Diagnostics, Discovery, LogonMatches
+| extend DllProfileKey = ProfileKey(
+             iff(isempty(DllSHA256) and DllSHA1 =~ SuspectDllSHA1, SuspectDllSHA256, DllSHA256), DllSHA1),
+         ProcessProfileKey = ProfileKey(ProcessSHA256, ProcessSHA1)
+| lookup kind=leftouter (Profiles | project HashKey, DllSigning = Signing)
+    on $left.DllProfileKey == $right.HashKey
+| lookup kind=leftouter (Profiles | project HashKey, ProcessSigning = Signing)
+    on $left.ProcessProfileKey == $right.HashKey
+| project ResultType, Timestamp, ProxyDevice, ProxyDeviceId, MatchMethod, Signal,
+          SignalAction, SignalCount, FirstSignal, SignalTime, SignalAge,
+          ProxyProcess, ProxyProcessPath, ProxyCommandLine,
+          ProcessInstance, ProcessPid, ProcessStart, ProcessSHA256, ProcessSHA1,
+          ProcessSigner = tostring(ProcessSigning.Signer),
+          ProcessSignatureState = tostring(ProcessSigning.SignatureState), ProcessSigning,
+          ProxyLocalIP, ProxyLocalIPs, RelayHost, NetworkRemoteIP = RemoteIP, NetworkRemotePort = RemotePort,
+          DllSource, DllTime, DllAction, DllMatch, DllName, DllPath, DllPreviousName, DllPreviousPath,
+          DllSHA256, DllSHA1, DllSigner = tostring(DllSigning.Signer),
+          DllSignatureState = tostring(DllSigning.SignatureState), DllSigning,
+          LogSource, ActionType, LogonType, Protocol, AccountDomain, AccountName,
+          AccountUpn, AccountSid, SourceDevice, SourceIP, TargetDevice,
+          AuthDestination, FailureReason, LogonReportId
+| order by Timestamp desc

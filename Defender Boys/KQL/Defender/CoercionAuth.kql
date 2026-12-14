@@ -1,0 +1,395 @@
+// Defender Boys 2026
+// @mattiasborg82
+// Remote IPC$ pipe opens, account attribution, and network conections
+let Lookback = 10d;
+let SidHistory = 30d;
+let LogonWindow = 30m;
+let CallbackWindow = 2m;
+let PipeSourceFilter = "10.100.1.216"; // Set to "" to include all pipe sources.
+let IncludeFailedConnections = false; // Set to true to include ConnectionFailed.
+//
+let IPKey = (ip:string) {
+    parse_ipv6(trim(@"\s+", ip))
+};
+let AccountKey = (account:string) {
+    tolower(extract(@"([^\\]+)$", 1, trim(@"\s+", account)))
+};
+//
+let AccessFlags = toscalar(
+    datatable(Bit:long, RightName:string)
+    [
+        0x00000001, "FILE_READ_DATA",
+        0x00000002, "FILE_WRITE_DATA",
+        0x00000004, "FILE_CREATE_PIPE_INSTANCE / FILE_APPEND_DATA",
+        0x00000008, "FILE_READ_EA",
+        0x00000010, "FILE_WRITE_EA",
+        0x00000020, "FILE_EXECUTE",
+        0x00000040, "FILE_DELETE_CHILD",
+        0x00000080, "FILE_READ_ATTRIBUTES",
+        0x00000100, "FILE_WRITE_ATTRIBUTES",
+        0x00010000, "DELETE",
+        0x00020000, "READ_CONTROL",
+        0x00040000, "WRITE_DAC",
+        0x00080000, "WRITE_OWNER",
+        0x00100000, "SYNCHRONIZE",
+        0x01000000, "ACCESS_SYSTEM_SECURITY",
+        0x02000000, "MAXIMUM_ALLOWED",
+        0x10000000, "GENERIC_ALL",
+        0x20000000, "GENERIC_EXECUTE",
+        0x40000000, "GENERIC_WRITE",
+        0x80000000, "GENERIC_READ"
+    ]
+    | summarize make_list(bag_pack("bit", Bit, "name", RightName))
+);
+let PipeOpens = materialize(
+    DeviceEvents
+    | where Timestamp >= ago(Lookback)
+    | where ActionType =~ "NamedPipeEvent" and isnotempty(RemoteIP)
+    | extend Pipe = parse_json(AdditionalFields), SourceIPKey = IPKey(RemoteIP)
+    | where isnotempty(SourceIPKey)
+    | where isempty(PipeSourceFilter) or SourceIPKey == IPKey(PipeSourceFilter)
+    | where not(coalesce(ipv6_is_in_any_range(SourceIPKey, dynamic([
+        "::/128", "::1/128", "::ffff:0:0/128", "::ffff:7f00:0/104"
+    ])), false))
+    | extend ShareName = tostring(Pipe.ShareName),
+             PipeName = tostring(Pipe.PipeName),
+             DesiredAccess = tolong(Pipe.DesiredAccess)
+    | where ShareName endswith "IPC$" and tostring(Pipe.FileOperation) =~ "File opened"
+    | extend ExpectedMachineAccount =
+        strcat(tolower(tostring(split(DeviceName, ".")[0])), "$")
+    | project Timestamp, DeviceId, DeviceName, ReportId,
+              PipeSourceIP = RemoteIP, SourceIPKey, ShareName, PipeName, DesiredAccess,
+              ExpectedMachineAccount, PipeAccount = AccountName,
+              PipeAccountKey = AccountKey(AccountName), AccountSid,
+              PipeProcess = InitiatingProcessFileName
+);
+let SidLogons =
+    DeviceLogonEvents
+    | where Timestamp >= ago(SidHistory) and ActionType =~ "LogonSuccess"
+    | where isnotempty(AccountSid) and isnotempty(AccountName)
+    | where DeviceId in (PipeOpens | distinct DeviceId)
+    | where AccountSid in (PipeOpens | where isnotempty(AccountSid) | distinct AccountSid)
+    | project DeviceId, AccountSid, LogonTime = Timestamp,
+              LogonAccount = AccountName, LogonAccountKey = AccountKey(AccountName),
+              LogonType, Protocol, LogonSourceIPKey = IPKey(RemoteIP);
+let PipeFindings =
+    PipeOpens
+    | join kind=leftouter (SidLogons) on DeviceId, AccountSid
+    | extend SameSourceNetworkLogon = coalesce(
+        LogonType =~ "Network" and SourceIPKey == LogonSourceIPKey
+        and LogonTime between ((Timestamp - LogonWindow) .. Timestamp), false)
+    | summarize
+        AccountsSeenForSid = make_set_if(LogonAccount, isnotempty(LogonAccount), 20),
+        MatchingSourceAccounts = make_set_if(LogonAccount, SameSourceNetworkLogon, 20),
+        MatchingSourceProtocols = make_set_if(Protocol, SameSourceNetworkLogon, 10),
+        LastMatchingSourceLogon = maxif(LogonTime, SameSourceNetworkLogon),
+        OwnAccountSeenForSid = countif(LogonAccountKey == ExpectedMachineAccount),
+        OwnAccountSourceLogons = countif(
+            SameSourceNetworkLogon and LogonAccountKey == ExpectedMachineAccount)
+        by Timestamp, DeviceId, DeviceName, ReportId, PipeSourceIP, ShareName,
+           PipeName, DesiredAccess, ExpectedMachineAccount, PipeAccount,
+           PipeAccountKey, AccountSid, PipeProcess
+    | extend Finding = case(
+        PipeAccountKey == ExpectedMachineAccount, "Target machine account on pipe event",
+        isnotempty(PipeAccountKey), "Different account on pipe event",
+        OwnAccountSourceLogons > 0, "Target machine SID matched to nearby same-source logon",
+        OwnAccountSeenForSid > 0, "Target machine SID seen in logon history",
+        array_length(AccountsSeenForSid) > 0, "SID resolved to a different account",
+        isempty(AccountSid), "Pipe event has no account SID",
+        "No successful logon found for this SID on the target")
+    | extend AccessMask = binary_and(DesiredAccess, 0xffffffff)
+    | mv-apply Flag = AccessFlags on (
+        extend RightName = tostring(Flag.name),
+               BitSet = binary_and(AccessMask, tolong(Flag.bit)) != 0
+        | summarize RequestedRights = make_list_if(RightName, BitSet)
+    )
+    | extend DesiredAccessHex = iff(isnull(AccessMask), "",
+                 strcat("0x", tohex(AccessMask, 8))),
+             UnmappedBitsHex = iff(isnull(AccessMask), "",
+                 strcat("0x", tohex(binary_and(AccessMask, 0x0ce0fe00), 8)));
+let Connections =
+    PipeOpens
+    | extend FirstBucket = bin(Timestamp, CallbackWindow)
+    | mv-expand TimeBucket = pack_array(FirstBucket, FirstBucket + CallbackWindow)
+        to typeof(datetime)
+    | project DeviceId, DeviceName, Timestamp, ReportId, SourceIPKey, TimeBucket
+    | join kind=inner (
+        DeviceNetworkEvents
+        | where Timestamp >= ago(Lookback)
+        | where DeviceId in (PipeOpens | distinct DeviceId)
+        | where ActionType in ("ConnectionSuccess", "InboundConnectionAccepted")
+            or (IncludeFailedConnections and ActionType == "ConnectionFailed")
+        | where isnotempty(LocalIP) or isnotempty(RemoteIP)
+        | project DeviceId, TimeBucket = bin(Timestamp, CallbackWindow),
+                  ConnectionTime = Timestamp, ConnectionReportId = ReportId,
+                  ConnectionAction = ActionType, NetworkProtocol = Protocol,
+                  ConnectionLocalIP = LocalIP, ConnectionLocalPort = LocalPort,
+                  ConnectionRemoteIP = RemoteIP, ConnectionRemotePort = RemotePort,
+                  ConnectionRemoteUrl = RemoteUrl,
+                  ConnectionProcess = InitiatingProcessFileName,
+                  ConnectionCommandLine = InitiatingProcessCommandLine,
+                  ConnectionProcessAccount = InitiatingProcessAccountName
+    ) on DeviceId, TimeBucket
+    | where ConnectionTime between (Timestamp .. (Timestamp + CallbackWindow))
+    | extend MatchesLocalIP = IPKey(ConnectionLocalIP) == SourceIPKey,
+             MatchesRemoteIP = IPKey(ConnectionRemoteIP) == SourceIPKey
+    | where MatchesLocalIP or MatchesRemoteIP
+    | extend PipeSourceIPMatchedOn = case(
+                 MatchesLocalIP and MatchesRemoteIP, "LocalIP and RemoteIP",
+                 MatchesLocalIP, "LocalIP",
+                 "RemoteIP"),
+             SecondsAfterPipeOpen = datetime_diff("second", ConnectionTime, Timestamp)
+    | project DeviceId, DeviceName, Timestamp, ReportId, ConnectionTime,
+              ConnectionReportId, ConnectionAction, SecondsAfterPipeOpen,
+              PipeSourceIPMatchedOn, ConnectionLocalIP, ConnectionLocalPort,
+              ConnectionRemoteIP, ConnectionRemotePort, ConnectionRemoteUrl,
+              NetworkProtocol, ConnectionProcess, ConnectionCommandLine,
+              ConnectionProcessAccount;
+PipeFindings
+| join kind=leftouter (Connections) on DeviceId, DeviceName, Timestamp, ReportId
+| extend NetworkFinding = case(
+    isnull(ConnectionTime), "No matching connection involving pipe source",
+    ConnectionAction == "InboundConnectionAccepted", "Inbound connection involving pipe source",
+    ConnectionAction == "ConnectionFailed", "Failed connection involving pipe source",
+    PipeSourceIPMatchedOn == "RemoteIP", "Outbound connection to pipe source",
+    "Connection involving pipe source")
+| project Timestamp, DeviceName, DeviceId, ReportId, Finding, PipeSourceIP,
+          ShareName, PipeName, PipeProcess, ExpectedMachineAccount, PipeAccount, AccountSid,
+          AccountsSeenForSid, MatchingSourceAccounts, MatchingSourceProtocols,
+          LastMatchingSourceLogon, DesiredAccess, DesiredAccessHex,
+          RequestedRights, UnmappedBitsHex, NetworkFinding, ConnectionTime,
+          SecondsAfterPipeOpen, ConnectionAction, ConnectionReportId,
+          PipeSourceIPMatchedOn, ConnectionLocalIP, ConnectionLocalPort,
+          ConnectionRemoteIP, ConnectionRemotePort, ConnectionRemoteUrl,
+          NetworkProtocol, ConnectionProcess, ConnectionProcessAccount,
+          ConnectionCommandLine
+| order by Timestamp desc, SecondsAfterPipeOpen asc
+
+// Diagnose missing SMB relay matches
+let Lookback = 10d;
+let SidHistory = 30d;
+let LogonWindow = 30m;
+let IPKey = (ip:string) { parse_ipv6(trim(@"\s+", ip)) };
+let AccountKey = (account:string) {
+    tolower(extract(@"([^\\]+)$", 1, trim(@"\s+", account)))
+};
+let PipeOpens = materialize(
+    DeviceEvents
+    | where Timestamp >= ago(Lookback)
+    | where ActionType =~ "NamedPipeEvent" and isnotempty(RemoteIP)
+    | extend Pipe = parse_json(AdditionalFields), SourceIPKey = IPKey(RemoteIP)
+    | extend ShareName = tostring(Pipe.ShareName),
+             PipeName = tostring(Pipe.PipeName),
+             DesiredAccess = tolong(Pipe.DesiredAccess)
+    | where ShareName endswith "IPC$" and tostring(Pipe.FileOperation) =~ "File opened"
+    | where isnotempty(SourceIPKey)
+    | where not(coalesce(ipv6_is_in_any_range(SourceIPKey, dynamic([
+        "::/128", "::1/128", "::ffff:0:0/128", "::ffff:7f00:0/104"
+    ])), false))
+    | extend ExpectedMachineAccount = strcat(tolower(tostring(split(DeviceName, ".")[0])), "$")
+    | project Timestamp, DeviceId, DeviceName, ReportId, SourceIP = RemoteIP,
+              SourceIPKey, ShareName, PipeName, DesiredAccess,
+              ExpectedMachineAccount, PipeAccount = AccountName,
+              PipeAccountKey = AccountKey(AccountName), AccountSid,
+              InitiatingProcessFileName
+);
+let SidLogons =
+    DeviceLogonEvents
+    | where Timestamp >= ago(SidHistory) and ActionType =~ "LogonSuccess"
+    | where isnotempty(AccountSid) and isnotempty(AccountName)
+    | where DeviceId in (PipeOpens | distinct DeviceId)
+    | where AccountSid in (PipeOpens | where isnotempty(AccountSid) | distinct AccountSid)
+    | project DeviceId, AccountSid, LogonTime = Timestamp, LogonAccount = AccountName,
+              LogonAccountKey = AccountKey(AccountName), LogonType, Protocol,
+              LogonSourceIPKey = IPKey(RemoteIP);
+PipeOpens
+| join kind=leftouter (SidLogons) on DeviceId, AccountSid
+| extend SameSourceNetworkLogon = coalesce(
+    LogonType =~ "Network" and SourceIPKey == LogonSourceIPKey
+    and LogonTime between ((Timestamp - LogonWindow) .. Timestamp), false)
+| summarize
+    AccountsSeenForSid = make_set_if(LogonAccount, isnotempty(LogonAccount), 20),
+    MatchingSourceAccounts = make_set_if(LogonAccount, SameSourceNetworkLogon, 20),
+    MatchingSourceProtocols = make_set_if(Protocol, SameSourceNetworkLogon, 10),
+    LastMatchingSourceLogon = maxif(LogonTime, SameSourceNetworkLogon),
+    OwnAccountSeenForSid = countif(LogonAccountKey == ExpectedMachineAccount),
+    OwnAccountSourceLogons = countif(
+        SameSourceNetworkLogon and LogonAccountKey == ExpectedMachineAccount)
+    by Timestamp, DeviceId, DeviceName, ReportId, SourceIP, ShareName, PipeName,
+       DesiredAccess, ExpectedMachineAccount, PipeAccount, PipeAccountKey,
+       AccountSid, InitiatingProcessFileName
+| extend Finding = case(
+    PipeAccountKey == ExpectedMachineAccount, "Target machine account recorded on pipe event",
+    isnotempty(PipeAccountKey), "Different account recorded on pipe event",
+    OwnAccountSourceLogons > 0, "Target machine SID matched to nearby same-source logon",
+    OwnAccountSeenForSid > 0, "Target machine SID seen in logon history",
+    array_length(AccountsSeenForSid) > 0, "SID resolved to a different account",
+    isempty(AccountSid), "Pipe event has no account SID",
+    "No successful logon found for this SID on the target")
+| extend DesiredAccessHex = iff(isnull(DesiredAccess), "",
+    strcat("0x", tohex(binary_and(DesiredAccess, 0xffffffff), 8)))
+| project Timestamp, DeviceName, DeviceId, ReportId, Finding, SourceIP, ShareName,
+          PipeName, ExpectedMachineAccount, PipeAccount, AccountSid,
+          AccountsSeenForSid, MatchingSourceAccounts, MatchingSourceProtocols,
+          LastMatchingSourceLogon, DesiredAccess, DesiredAccessHex,
+          InitiatingProcessFileName
+| order by Timestamp desc
+
+
+// Remote IPC$ pipe opens, account attribution, and possible outbound callbacks.
+let Lookback = 10d;
+let SidHistory = 30d;
+let LogonWindow = 30m;
+let CallbackWindow = 2m;
+let PipeSourceFilter = ""; // Set specific IPAddress to filter
+let IncludeFailedConnections = false;
+let IPKey = (ip:string) { parse_ipv6(trim(@"\s+", ip)) };
+let AccountKey = (account:string) {
+    tolower(extract(@"([^\\]+)$", 1, trim(@"\s+", account)))
+};
+let AccessFlags = toscalar(
+    datatable(Bit:long, RightName:string)
+    [
+        0x00000001, "FILE_READ_DATA",
+        0x00000002, "FILE_WRITE_DATA",
+        0x00000004, "FILE_CREATE_PIPE_INSTANCE / FILE_APPEND_DATA",
+        0x00000008, "FILE_READ_EA",
+        0x00000010, "FILE_WRITE_EA",
+        0x00000020, "FILE_EXECUTE",
+        0x00000040, "FILE_DELETE_CHILD",
+        0x00000080, "FILE_READ_ATTRIBUTES",
+        0x00000100, "FILE_WRITE_ATTRIBUTES",
+        0x00010000, "DELETE",
+        0x00020000, "READ_CONTROL",
+        0x00040000, "WRITE_DAC",
+        0x00080000, "WRITE_OWNER",
+        0x00100000, "SYNCHRONIZE",
+        0x01000000, "ACCESS_SYSTEM_SECURITY",
+        0x02000000, "MAXIMUM_ALLOWED",
+        0x10000000, "GENERIC_ALL",
+        0x20000000, "GENERIC_EXECUTE",
+        0x40000000, "GENERIC_WRITE",
+        0x80000000, "GENERIC_READ"
+    ]
+    | summarize make_list(bag_pack("bit", Bit, "name", RightName))
+);
+let PipeOpens = materialize(
+    DeviceEvents
+    | where Timestamp >= ago(Lookback)
+    | where ActionType =~ "NamedPipeEvent" and isnotempty(RemoteIP)
+    | extend Pipe = parse_json(AdditionalFields), SourceIPKey = IPKey(RemoteIP)
+    | where isempty(PipeSourceFilter) or SourceIPKey == IPKey(PipeSourceFilter)
+    | where isnotempty(SourceIPKey)
+    | where not(coalesce(ipv6_is_in_any_range(SourceIPKey, dynamic([
+        "::/128", "::1/128", "::ffff:0:0/128", "::ffff:7f00:0/104"
+    ])), false))
+    | extend ShareName = tostring(Pipe.ShareName),
+             PipeName = tostring(Pipe.PipeName),
+             DesiredAccess = tolong(Pipe.DesiredAccess)
+    | where ShareName endswith "IPC$" and tostring(Pipe.FileOperation) =~ "File opened"
+    | extend ExpectedMachineAccount =
+        strcat(tolower(tostring(split(DeviceName, ".")[0])), "$")
+    | project Timestamp, DeviceId, DeviceName, ReportId,
+              PipeSourceIP = RemoteIP, SourceIPKey, ShareName, PipeName, DesiredAccess,
+              ExpectedMachineAccount, PipeAccount = AccountName,
+              PipeAccountKey = AccountKey(AccountName), AccountSid,
+              PipeProcess = InitiatingProcessFileName
+);
+let SidLogons =
+    DeviceLogonEvents
+    | where Timestamp >= ago(SidHistory) and ActionType =~ "LogonSuccess"
+    | where isnotempty(AccountSid) and isnotempty(AccountName)
+    | where DeviceId in (PipeOpens | distinct DeviceId)
+    | where AccountSid in (PipeOpens | where isnotempty(AccountSid) | distinct AccountSid)
+    | project DeviceId, AccountSid, LogonTime = Timestamp,
+              LogonAccount = AccountName, LogonAccountKey = AccountKey(AccountName),
+              LogonType, Protocol, LogonSourceIPKey = IPKey(RemoteIP);
+let PipeFindings =
+    PipeOpens
+    | join kind=leftouter (SidLogons) on DeviceId, AccountSid
+    | extend SameSourceNetworkLogon = coalesce(
+        LogonType =~ "Network" and SourceIPKey == LogonSourceIPKey
+        and LogonTime between ((Timestamp - LogonWindow) .. Timestamp), false)
+    | summarize
+        AccountsSeenForSid = make_set_if(LogonAccount, isnotempty(LogonAccount), 20),
+        MatchingSourceAccounts = make_set_if(LogonAccount, SameSourceNetworkLogon, 20),
+        MatchingSourceProtocols = make_set_if(Protocol, SameSourceNetworkLogon, 10),
+        LastMatchingSourceLogon = maxif(LogonTime, SameSourceNetworkLogon),
+        OwnAccountSeenForSid = countif(LogonAccountKey == ExpectedMachineAccount),
+        OwnAccountSourceLogons = countif(
+            SameSourceNetworkLogon and LogonAccountKey == ExpectedMachineAccount)
+        by Timestamp, DeviceId, DeviceName, ReportId, PipeSourceIP, ShareName,
+           PipeName, DesiredAccess, ExpectedMachineAccount, PipeAccount,
+           PipeAccountKey, AccountSid, PipeProcess
+    | extend Finding = case(
+        PipeAccountKey == ExpectedMachineAccount, "Target machine account on pipe event",
+        isnotempty(PipeAccountKey), "Different account on pipe event",
+        OwnAccountSourceLogons > 0, "Target machine SID matched to nearby same-source logon",
+        OwnAccountSeenForSid > 0, "Target machine SID seen in logon history",
+        array_length(AccountsSeenForSid) > 0, "SID resolved to a different account",
+        isempty(AccountSid), "Pipe event has no account SID",
+        "No successful logon found for this SID on the target")
+    // Treat DesiredAccess as a 32-bit mask, including when stored as a signed value.
+    | extend AccessMask = binary_and(DesiredAccess, 0xffffffff)
+    | mv-apply Flag = AccessFlags on (
+        extend RightName = tostring(Flag.name),
+               BitSet = binary_and(AccessMask, tolong(Flag.bit)) != 0
+        | summarize RequestedRights = make_list_if(RightName, BitSet)
+    )
+    | extend DesiredAccessHex = iff(isnull(AccessMask), "",
+                 strcat("0x", tohex(AccessMask, 8))),
+             UnmappedBitsHex = iff(isnull(AccessMask), "",
+                 strcat("0x", tohex(binary_and(AccessMask, 0x0ce0fe00), 8)));
+let Connections =
+    PipeOpens
+    // Examine both time buckets the callback window can overlap.
+    | extend FirstBucket = bin(Timestamp, CallbackWindow)
+    | mv-expand TimeBucket = pack_array(FirstBucket, FirstBucket + CallbackWindow)
+        to typeof(datetime)
+    | project DeviceId, DeviceName, Timestamp, ReportId, SourceIPKey, TimeBucket
+    | join kind=inner (
+        DeviceNetworkEvents
+        | where Timestamp >= ago(Lookback)
+        | where DeviceId in (PipeOpens | distinct DeviceId)
+        | where ActionType == "ConnectionSuccess"
+            or (IncludeFailedConnections and ActionType == "ConnectionFailed")
+        | where isnotempty(RemoteIP)
+        | project DeviceId, TimeBucket = bin(Timestamp, CallbackWindow),
+                  ConnectionTime = Timestamp, ConnectionReportId = ReportId,
+                  ConnectionAction = ActionType, NetworkProtocol = Protocol,
+                  ConnectionLocalIP = LocalIP, ConnectionLocalPort = LocalPort,
+                  DestinationIP = RemoteIP, DestinationPort = RemotePort,
+                  DestinationUrl = RemoteUrl,
+                  ConnectionProcess = InitiatingProcessFileName,
+                  ConnectionCommandLine = InitiatingProcessCommandLine,
+                  ConnectionProcessAccount = InitiatingProcessAccountName
+    ) on DeviceId, TimeBucket
+    | where ConnectionTime between (Timestamp .. (Timestamp + CallbackWindow))
+    | extend SecondsAfterPipeOpen = datetime_diff("second", ConnectionTime, Timestamp),
+             BackToPipeSource = IPKey(DestinationIP) == SourceIPKey,
+             DestinationPortCategory = case(
+                 DestinationPort in (139, 445), "SMB port",
+                 DestinationPort in (80, 443, 8080, 8443), "Common HTTP(S) port",
+                 "Other port")
+    | project DeviceId, DeviceName, Timestamp, ReportId, ConnectionTime,
+              ConnectionReportId, ConnectionAction, SecondsAfterPipeOpen,
+              BackToPipeSource, ConnectionLocalIP, ConnectionLocalPort,
+              DestinationIP, DestinationPort, DestinationUrl, DestinationPortCategory,
+              NetworkProtocol, ConnectionProcess, ConnectionCommandLine,
+              ConnectionProcessAccount;
+PipeFindings
+| join kind=leftouter (Connections) on DeviceId, DeviceName, Timestamp, ReportId
+| extend NetworkFinding = case(
+    isnull(ConnectionTime), "No matching outbound connection recorded",
+    BackToPipeSource, "Connection back to pipe source",
+    "Connection to another destination")
+| project Timestamp, DeviceName, DeviceId, ReportId, Finding, PipeSourceIP,
+          ShareName, PipeName, PipeProcess, ExpectedMachineAccount, PipeAccount, AccountSid,
+          AccountsSeenForSid, MatchingSourceAccounts, MatchingSourceProtocols,
+          LastMatchingSourceLogon, DesiredAccess, DesiredAccessHex,
+          RequestedRights, UnmappedBitsHex, NetworkFinding, ConnectionTime,
+          SecondsAfterPipeOpen, ConnectionAction, ConnectionReportId,
+          ConnectionLocalIP, ConnectionLocalPort, DestinationIP, DestinationPort,
+          DestinationUrl, DestinationPortCategory, NetworkProtocol, ConnectionProcess,
+          ConnectionProcessAccount, ConnectionCommandLine
+| order by Timestamp desc, SecondsAfterPipeOpen asc

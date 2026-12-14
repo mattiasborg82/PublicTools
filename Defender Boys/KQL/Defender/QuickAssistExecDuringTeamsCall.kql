@@ -1,0 +1,214 @@
+
+
+// DefenderBoys
+// Known bad Originator mapping
+let lookback = 7d;
+let knownOriginator = "InsertKnownBadOriginatorHere"; //If known, otherwise leave as is
+let CallEvents = materialize(
+    CallActivityEvents
+    | where ActivityTimestamp >= ago(lookback + 1d)
+    | where isnotempty(CallId)
+    | project CallId, OriginatorUpn, ActivityTimestamp, ActivityType,
+              ParticipantUpn = tolower(trim(" ", ActivityInitiatorUpn))
+);
+let CallOriginators =
+    CallEvents
+    | where isnotempty(OriginatorUpn)
+    | summarize arg_max(ActivityTimestamp, OriginatorUpn) by CallId
+    | project CallId, OriginatorUpn;
+let CallWindows =
+    CallEvents
+    | where ActivityType in ("JoinCall", "LeaveCall")
+    | where isnotempty(ParticipantUpn)
+    | distinct CallId, ParticipantUpn, ActivityTimestamp, ActivityType
+    | sort by CallId asc, ParticipantUpn asc, ActivityTimestamp asc, ActivityType asc
+    | extend NextCallId = next(CallId),
+             NextUpn = next(ParticipantUpn),
+             NextActivity = next(ActivityType),
+             LeaveTime = next(ActivityTimestamp)
+    | where ActivityType == "JoinCall" and NextActivity == "LeaveCall"
+    | where CallId == NextCallId and ParticipantUpn == NextUpn
+    | project CallId, ParticipantUpn, JoinTime = ActivityTimestamp, LeaveTime;
+let QuickAssistActivity = materialize(
+    union
+        (DeviceProcessEvents
+         | where Timestamp >= ago(lookback)
+         | where ActionType == "ProcessCreated" and FileName =~ "QuickAssist.exe"
+         | project DeviceId, DeviceName, ProcessId, FolderPath, ProcessCommandLine,
+                   QuickAssistStartTime = coalesce(ProcessCreationTime, Timestamp),
+                   ObservedTime = coalesce(ProcessCreationTime, Timestamp),
+                   Evidence = "Process launch", NetworkAction = "", RemoteEndpoint = "",
+                   ProcessUpn = tolower(trim(" ", AccountUpn)),
+                   ProcessObjectId = tolower(AccountObjectId), ProcessSid = tolower(AccountSid),
+                   ProcessName = tolower(AccountName), ProcessDomain = tolower(AccountDomain)),
+        (DeviceNetworkEvents
+         | where Timestamp >= ago(lookback)
+         | where InitiatingProcessFileName =~ "QuickAssist.exe"
+         | project DeviceId, DeviceName, ProcessId = InitiatingProcessId,
+                   FolderPath = InitiatingProcessFolderPath,
+                   ProcessCommandLine = InitiatingProcessCommandLine,
+                   QuickAssistStartTime = InitiatingProcessCreationTime,
+                   ObservedTime = Timestamp,
+                   Evidence = "Network activity", NetworkAction = ActionType,
+                   RemoteEndpoint = coalesce(RemoteUrl, RemoteIP),
+                   ProcessUpn = tolower(trim(" ", InitiatingProcessAccountUpn)),
+                   ProcessObjectId = tolower(InitiatingProcessAccountObjectId),
+                   ProcessSid = tolower(InitiatingProcessAccountSid),
+                   ProcessName = tolower(InitiatingProcessAccountName),
+                   ProcessDomain = tolower(InitiatingProcessAccountDomain))
+);
+let IdentityKeys =
+    IdentityInfo
+    | extend ParticipantUpn = tolower(trim(" ", AccountUpn))
+    | where isnotempty(ParticipantUpn)
+    | summarize arg_max(Timestamp, AccountObjectId, OnPremSid, CloudSid, AccountDomain, AccountName)
+        by ParticipantUpn
+    | extend Keys = pack_array(
+        iff(isnotempty(AccountObjectId), strcat("id:", tolower(AccountObjectId)), ""),
+        iff(isnotempty(OnPremSid), strcat("sid:", tolower(OnPremSid)), ""),
+        iff(isnotempty(CloudSid), strcat("sid:", tolower(CloudSid)), ""),
+        iff(isnotempty(AccountDomain) and isnotempty(AccountName),
+            strcat("name:", tolower(AccountDomain), "\\", tolower(AccountName)), "")
+      )
+    | mv-expand IdentityKey = Keys to typeof(string)
+    | where isnotempty(IdentityKey)
+    | distinct IdentityKey, ParticipantUpn;
+let ResolvedActivity =
+    union
+        (QuickAssistActivity
+         | where isnotempty(ProcessUpn)
+         | extend ParticipantUpn = ProcessUpn, IdentityMatch = "Process UPN", MatchRank = 4),
+        (QuickAssistActivity
+         | extend Keys = pack_array(
+             iff(isnotempty(ProcessObjectId), strcat("id:", ProcessObjectId), ""),
+             iff(isnotempty(ProcessSid), strcat("sid:", ProcessSid), ""),
+             iff(isnotempty(ProcessName) and isnotempty(ProcessDomain),
+                 strcat("name:", ProcessDomain, "\\", ProcessName), "")
+           )
+         | mv-expand IdentityKey = Keys to typeof(string)
+         | where isnotempty(IdentityKey)
+         | join kind=inner IdentityKeys on IdentityKey
+         | where IdentityKey !startswith "name:"
+             or isempty(ProcessUpn) or ProcessUpn == ParticipantUpn
+         | extend MatchRank = case(IdentityKey startswith "id:", 3,
+                                   IdentityKey startswith "sid:", 2, 1)
+         | extend IdentityMatch = case(MatchRank == 3, "Entra object ID",
+                                       MatchRank == 2, "SID", "Domain and username")
+         | project-away Keys, IdentityKey, IdentityKey1)
+    | summarize arg_max(MatchRank, *) by DeviceId, ProcessId, QuickAssistStartTime,
+                  ParticipantUpn, ObservedTime, Evidence, NetworkAction, RemoteEndpoint;
+ResolvedActivity
+| join kind=inner CallWindows on ParticipantUpn
+| where ObservedTime between (JoinTime .. LeaveTime)
+| summarize FirstQuickAssistActivity = min(ObservedTime),
+            LastQuickAssistActivity = max(ObservedTime),
+            LaunchEvents = countif(Evidence == "Process launch"),
+            NetworkEvents = countif(Evidence == "Network activity"),
+            RemoteEndpoints = make_set_if(RemoteEndpoint, isnotempty(RemoteEndpoint), 20),
+            NetworkActions = make_set_if(NetworkAction, isnotempty(NetworkAction), 10),
+            arg_max(MatchRank, IdentityMatch, DeviceName, ProcessUpn, ProcessDomain,
+                    ProcessName, FolderPath, ProcessCommandLine)
+    by CallId, ParticipantUpn, JoinTime, LeaveTime, DeviceId, ProcessId, QuickAssistStartTime
+| lookup kind=leftouter CallOriginators on CallId
+| extend IsKnownOriginator = OriginatorUpn =~ knownOriginator,
+         StartedBeforeJoin = isnotnull(QuickAssistStartTime) and QuickAssistStartTime < JoinTime,
+         TimeAfterJoin = FirstQuickAssistActivity - JoinTime
+| project FirstQuickAssistActivity, LastQuickAssistActivity, ParticipantUpn,
+          OriginatorUpn, IsKnownOriginator, DeviceName, CallId, JoinTime, LeaveTime,
+          QuickAssistStartTime, StartedBeforeJoin, TimeAfterJoin, LaunchEvents, NetworkEvents,
+          RemoteEndpoints, NetworkActions, IdentityMatch, ProcessUpn, ProcessDomain,
+          ProcessName, ProcessId, FolderPath, ProcessCommandLine, DeviceId
+| order by IsKnownOriginator desc, FirstQuickAssistActivity desc
+
+
+// Defender Boys
+// Trace Quick assist events related to call with known bad Originator UPN
+let lookback = 7d;
+let originator = "Insert known bad Originator UPN here";
+let CallEvents = materialize(
+    CallActivityEvents
+    | where ActivityTimestamp >= ago(lookback + 1d)
+    | where isnotempty(CallId)
+    | project CallId, OriginatorUpn, ActivityTimestamp, ActivityType,
+              ParticipantUpn = tolower(trim(" ", ActivityInitiatorUpn))
+);
+let TargetCalls = materialize(
+    CallEvents
+    | where OriginatorUpn contains originator
+    | summarize arg_max(ActivityTimestamp, OriginatorUpn) by CallId
+    | project CallId, OriginatorUpn
+);
+let CallWindows =
+    CallEvents
+    | where ActivityType in ("JoinCall", "LeaveCall")
+    | where isnotempty(ParticipantUpn)
+    | where CallId in (TargetCalls | project CallId)
+    | distinct CallId, ParticipantUpn, ActivityTimestamp, ActivityType
+    | sort by CallId asc, ParticipantUpn asc, ActivityTimestamp asc, ActivityType asc
+    | extend NextCallId = next(CallId),
+             NextUpn = next(ParticipantUpn),
+             NextActivity = next(ActivityType),
+             LeaveTime = next(ActivityTimestamp)
+    | where ActivityType == "JoinCall" and NextActivity == "LeaveCall"
+    | where CallId == NextCallId and ParticipantUpn == NextUpn
+    | project CallId, ParticipantUpn, JoinTime = ActivityTimestamp, LeaveTime;
+let Launches = materialize(
+    DeviceProcessEvents
+    | where Timestamp >= ago(lookback)
+    | where ActionType == "ProcessCreated" and FileName =~ "QuickAssist.exe"
+    | project QuickAssistTime = coalesce(ProcessCreationTime, Timestamp),
+              DeviceId, DeviceName, ProcessId, FolderPath, ProcessCommandLine,
+              ProcessUpn = tolower(trim(" ", AccountUpn)),
+              ProcessObjectId = tolower(AccountObjectId),
+              ProcessSid = tolower(AccountSid),
+              ProcessName = tolower(AccountName),
+              ProcessDomain = tolower(AccountDomain)
+);
+let IdentityKeys =
+    IdentityInfo
+    | extend ParticipantUpn = tolower(trim(" ", AccountUpn))
+    | where isnotempty(ParticipantUpn)
+    | summarize arg_max(Timestamp, AccountObjectId, OnPremSid, CloudSid, AccountDomain, AccountName)
+        by ParticipantUpn
+    | extend Keys = pack_array(
+        iff(isnotempty(AccountObjectId), strcat("id:", tolower(AccountObjectId)), ""),
+        iff(isnotempty(OnPremSid), strcat("sid:", tolower(OnPremSid)), ""),
+        iff(isnotempty(CloudSid), strcat("sid:", tolower(CloudSid)), ""),
+        iff(isnotempty(AccountDomain) and isnotempty(AccountName),
+            strcat("name:", tolower(AccountDomain), "\\", tolower(AccountName)), "")
+      )
+    | mv-expand IdentityKey = Keys to typeof(string)
+    | where isnotempty(IdentityKey)
+    | distinct IdentityKey, ParticipantUpn;
+let ResolvedLaunches =
+    union
+        (Launches
+         | where isnotempty(ProcessUpn)
+         | extend ParticipantUpn = ProcessUpn, IdentityMatch = "Process UPN", MatchRank = 4),
+        (Launches
+         | extend Keys = pack_array(
+             iff(isnotempty(ProcessObjectId), strcat("id:", ProcessObjectId), ""),
+             iff(isnotempty(ProcessSid), strcat("sid:", ProcessSid), ""),
+             iff(isnotempty(ProcessName) and isnotempty(ProcessDomain),
+                 strcat("name:", ProcessDomain, "\\", ProcessName), "")
+           )
+         | mv-expand IdentityKey = Keys to typeof(string)
+         | where isnotempty(IdentityKey)
+         | join kind=inner IdentityKeys on IdentityKey
+         | where IdentityKey !startswith "name:"
+             or isempty(ProcessUpn) or ProcessUpn == ParticipantUpn
+         | extend MatchRank = case(IdentityKey startswith "id:", 3,
+                                   IdentityKey startswith "sid:", 2, 1)
+         | extend IdentityMatch = case(MatchRank == 3, "Entra object ID",
+                                        MatchRank == 2, "SID", "Domain and username")
+         | project-away Keys, IdentityKey, IdentityKey1)
+    | summarize arg_max(MatchRank, *) by DeviceId, ProcessId, QuickAssistTime, ParticipantUpn;
+ResolvedLaunches
+| join kind=inner CallWindows on ParticipantUpn
+| where QuickAssistTime between (JoinTime .. LeaveTime)
+| lookup kind=leftouter TargetCalls on CallId
+| project QuickAssistTime, ParticipantUpn, OriginatorUpn, DeviceName, CallId,
+          JoinTime, LeaveTime, TimeAfterJoin = QuickAssistTime - JoinTime,
+          IdentityMatch, ProcessUpn, ProcessDomain, ProcessName,
+          ProcessId, FolderPath, ProcessCommandLine
+| order by QuickAssistTime desc

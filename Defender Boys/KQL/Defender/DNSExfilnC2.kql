@@ -1,0 +1,62 @@
+// Defender Boys
+// DNS C2 Communication
+let TimeWindow = 5m;
+let MinUniqueChildren = 20;
+let MinTotalQueries = 20;
+let MinAvgChildLength = 20;
+let MinMaxChildLength = 50;
+let MaxParentDepth = 5;
+let Dns =
+DeviceNetworkEvents
+| where ActionType == "DnsConnectionInspected"
+| extend AF = parse_json(AdditionalFields)
+| extend Query = tolower(trim_end(@"\.", tostring(AF.query)))
+| where not( Query has_any("edgezone","netflix.com",".arpa","_ldap.","._tcp","microsoft.com","mail.google","chat.google","workspace.google","office.net","play.google","apis.google","www.google","clients6.google","ih3.google","drive.google","accounts.google","mtalk.google","clients.google","docs.google","meet.google","contacts.google"))
+| extend QType = tostring(AF.qtype_name)
+| extend RCode = tostring(AF.rcode_name)
+| extend Direction = tostring(AF.direction)
+| where isnotempty(Query)
+| extend Labels = split(Query, ".")
+| where array_length(Labels) >= 3
+| mv-expand ParentDepth = range(2, MaxParentDepth, 1) to typeof(int)
+| where array_length(Labels) > ParentDepth
+| extend Parent = strcat_array(array_slice(Labels, array_length(Labels) - ParentDepth, array_length(Labels)), ".")
+| extend Child = strcat_array(array_slice(Labels, 0, array_length(Labels) - ParentDepth), ".")
+| where isnotempty(Parent) and isnotempty(Child);
+Dns
+| extend ChildNoDots = replace_string(Child, ".", "")
+| extend B64Candidate = replace_string(replace_string(ChildNoDots, "-", "+"), "_", "/")
+| extend B64Candidate = strcat(B64Candidate, substring("===", 0, (4 - strlen(B64Candidate) % 4) % 4))
+| extend Decoded = base64_decode_tostring(B64Candidate)
+| summarize
+    TotalQueries = count(),
+    UniqueChildren = dcount(Child),
+    UniqueQueries = dcount(Query),
+    AvgChildLength = avg(strlen(Child)),
+    MaxChildLength = max(strlen(Child)),
+    AvgLabelsInChild = avg(array_length(split(Child, "."))),
+    QueryTypes = make_set(QType, 10),
+    RCodes = make_set(RCode, 10),
+    Directions = make_set(Direction, 10),
+    ExampleParents = make_set(Parent, 5),
+    ExampleChildren = make_set(Child, 10),
+    ExampleQueries = make_set(Query, 10),
+    DecodedExamples = make_set_if(Decoded, isnotempty(Decoded), 10),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp)
+    by DeviceName, Parent, ParentDepth, bin(Timestamp, TimeWindow)
+| extend DurationSeconds = datetime_diff("second", LastSeen, FirstSeen)
+| extend QueriesPerMinute = iff(DurationSeconds > 0, round(TotalQueries * 60.0 / DurationSeconds, 2), todouble(TotalQueries))
+| extend SuspicionScore =
+    0
+    + iff(UniqueChildren >= MinUniqueChildren, 3, 0)
+    + iff(TotalQueries >= MinTotalQueries, 2, 0)
+    + iff(AvgChildLength >= MinAvgChildLength, 2, 0)
+    + iff(MaxChildLength >= MinMaxChildLength, 2, 0)
+    + iff(set_has_element(RCodes, "NXDOMAIN"), 1, 0)
+    + iff(set_has_element(QueryTypes, "TXT"), 1, 0)
+| where UniqueChildren >= MinUniqueChildren
+| where TotalQueries >= MinTotalQueries
+| where AvgChildLength >= MinAvgChildLength or MaxChildLength >= MinMaxChildLength
+| order by SuspicionScore desc, UniqueChildren desc, TotalQueries desc, AvgChildLength desc
+| where QueriesPerMinute > 20

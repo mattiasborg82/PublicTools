@@ -1,0 +1,77 @@
+// Defender Boys 2026
+// Hunts for DNS tunneling or C2 patterns by finding many distinct child names under a parent in IdentityQueryEvents.
+// Blank QueryTarget values cannot be analyzed. Missing Count defaults to 1, and aggregated rows make the rate approximate.
+let Lookback = 3d;
+let TimeWindow = 5m;
+let MinUniqueChildren = 10;
+let MinTotalQueries = 10;
+let MinAvgChildLength = 8;
+let MinMaxChildLength = 8;
+let MinQueriesPerMinute = 20.0;
+let MaxParentDepth = 5;
+let FocusDomain = ""; // Set to "badexample.com" to investigate that domain only
+let ExcludedSuffixPattern =
+    @"(?:^|\.)(?:arpa|netflix\.com|microsoft\.com|office\.net|(?:mail|chat|workspace|play|apis|www|clients6|ih3|drive|accounts|mtalk|clients|docs|meet|contacts)\.google\.com)$";
+IdentityQueryEvents
+| where Timestamp >= ago(Lookback)
+| where ActionType == "DNS query"
+| where isnotempty(QueryTarget)
+| extend AF = parse_json(AdditionalFields),
+         OriginalDnsName = trim_end(@"\.+", trim(@"\s+", QueryTarget))
+| extend DnsName = tolower(OriginalDnsName),
+         SourceDevice = tolower(coalesce(DeviceName, IPAddress, tostring(AF["FROM.DEVICE"]))),
+         Resolver = coalesce(DestinationDeviceName, DestinationIPAddress, tostring(AF["TO.DEVICE"])),
+         ReportedCount = tolong(tostring(AF.Count)),
+         RecordType = iff(QueryType in~ ("Text", "TXT"), "TXT", toupper(QueryType))
+| where isnotempty(SourceDevice) and isnotempty(DnsName)
+| where isempty(FocusDomain)
+    or DnsName =~ FocusDomain
+    or DnsName endswith strcat(".", FocusDomain)
+| where not(DnsName matches regex ExcludedSuffixPattern)
+| where not(DnsName matches regex @"(?:^|\.)(?:edgezone|_ldap|_tcp|_udp|_grpc_config)\.")
+| extend QueryCount = iff(isnull(ReportedCount) or ReportedCount < 1, tolong(1), ReportedCount),
+         Labels = split(OriginalDnsName, ".")
+| extend LabelCount = array_length(Labels)
+| where LabelCount >= 3
+| mv-expand ParentDepth = range(2, MaxParentDepth, 1) to typeof(long)
+| where ParentDepth < LabelCount
+| extend SplitAt = LabelCount - ParentDepth
+| extend Parent = tolower(strcat_array(array_slice(Labels, SplitAt, -1), ".")),
+         OriginalChild = strcat_array(array_slice(Labels, 0, SplitAt - 1), ".")
+| extend Child = tolower(OriginalChild),
+         ChildLength = strlen(OriginalChild),
+         ChildLabelCount = SplitAt,
+         Base64Candidate = replace_string(
+             replace_string(replace_string(OriginalChild, ".", ""), "-", "+"), "_", "/")
+| extend Base64Candidate = strcat(
+    Base64Candidate, substring("===", 0, (4 - strlen(Base64Candidate) % 4) % 4))
+| extend Decoded = base64_decode_tostring(Base64Candidate)
+| summarize EventRows = count(),
+            TotalQueries = sum(QueryCount),
+            UniqueChildren = dcount(Child),
+            UniqueQueries = dcount(DnsName),
+            AvgChildLength = avg(ChildLength),
+            MaxChildLength = max(ChildLength),
+            AvgLabelsInChild = avg(ChildLabelCount),
+            QueryTypes = make_set_if(RecordType, isnotempty(RecordType), 10),
+            SourceIPs = make_set_if(IPAddress, isnotempty(IPAddress), 10),
+            Resolvers = make_set_if(Resolver, isnotempty(Resolver), 10),
+            ExampleChildren = make_set(OriginalChild, 10),
+            ExampleQueries = make_set(OriginalDnsName, 10),
+            DecodedExamples = make_set_if(Decoded, isnotempty(Decoded), 10),
+            FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp)
+    by SourceDevice, Parent, ParentDepth, WindowStart = bin(Timestamp, TimeWindow)
+| where UniqueChildren >= MinUniqueChildren and TotalQueries >= MinTotalQueries
+| where AvgChildLength >= MinAvgChildLength or MaxChildLength >= MinMaxChildLength
+| extend DurationSeconds = (LastSeen - FirstSeen) / 1s
+| extend QueriesPerMinute = iff(
+    DurationSeconds > 0,
+    round(TotalQueries * 60.0 / max_of(1.0, DurationSeconds), 2),
+    todouble(TotalQueries))
+| where QueriesPerMinute > MinQueriesPerMinute
+| extend SuspicionScore = 5
+    + iff(AvgChildLength >= MinAvgChildLength, 2, 0)
+    + iff(MaxChildLength >= MinMaxChildLength, 2, 0)
+    + iff(set_has_element(QueryTypes, "TXT"), 1, 0)
+| order by SuspicionScore desc, UniqueChildren desc, TotalQueries desc, AvgChildLength desc

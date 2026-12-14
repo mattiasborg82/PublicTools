@@ -1,0 +1,32 @@
+// Defender Boys 2026
+// Detect rundll32 WebDAV-to-named-pipe commands in named-pipe telemetry.
+let Lookback = 7d;
+let DavDllPattern = @"(?i)^[a-z]:\\windows\\(?:system32|syswow64)\\davclnt\.dll,davsetcookie$";
+let PipeUrlPattern = @"(?i)^https?://[^/\s?#]+(?:/[^?\s#]*)?/(?:print/pipe/\S*|pipe/(?:spoolss|srvsvc))$";
+DeviceEvents
+| where Timestamp >= ago(Lookback)
+| where ActionType =~ "NamedPipeEvent"
+//| where InitiatingProcessFileName =~ "rundll32.exe"
+//| where InitiatingProcessCommandLine has "DavSetCookie"
+| extend Arguments = parse_command_line(InitiatingProcessCommandLine, "windows")
+// Match the DLL and URL as separate arguments, in either order.
+| mv-apply Argument = Arguments to typeof(string) on (
+    extend IsDavDll = Argument matches regex DavDllPattern,
+           IsPipeUrl = Argument matches regex PipeUrlPattern
+    | summarize DavDllArguments = make_set_if(Argument, IsDavDll),
+                MatchedUrls = make_set_if(Argument, IsPipeUrl)
+)
+| where array_length(DavDllArguments) > 0 and array_length(MatchedUrls) > 0
+// Keep the observed pipe details alongside the URL from the command line.
+| extend PipeDetails = parse_json(AdditionalFields)
+| project Timestamp, DeviceId, DeviceName, ReportId, ActionType,
+          InitiatingProcessAccountDomain, InitiatingProcessAccountName,
+          InitiatingProcessFileName, InitiatingProcessId,
+          InitiatingProcessParentFileName, InitiatingProcessCommandLine,
+          DavDllArguments, MatchedUrls,
+          PipeName = tostring(PipeDetails.PipeName),
+          NamedPipeEnd = tostring(PipeDetails.NamedPipeEnd),
+          FileOperation = tostring(PipeDetails.FileOperation),
+          RemoteClientsAccess = tostring(PipeDetails.RemoteClientsAccess),
+          DesiredAccess = tolong(PipeDetails.DesiredAccess)
+| order by Timestamp desc

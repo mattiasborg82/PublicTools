@@ -1,0 +1,133 @@
+// Defender Boys 2025 - Entra Sign-In Baseline
+// Run in ADX or Defender Advanced Hunting. RetentionDays includes ReviewDays.
+// Set RetentionDays to the number of days actually queryable in the selected surface.
+let RetentionDays = 365;
+let ReviewDays = 7;
+let MinimumBaselineSignIns = 10;
+let MinimumFieldObservations = 5;
+let ShowOnlyDeviations = true;
+let EndTime = now();
+let ReviewStart = EndTime - ReviewDays * 1d;
+let HistoryStart = EndTime - RetentionDays * 1d;
+let SignIns = (WindowStart:datetime, WindowEnd:datetime) {
+    EntraIdSignInEvents
+    | where Timestamp >= WindowStart and Timestamp < WindowEnd
+    | where ErrorCode == 0 and LogonType has "interactiveUser" and LogonType !has "nonInteractiveUser"
+    | extend TenantKey = tolower(tostring(column_ifexists("TenantId", ""))),
+             ObjectId = tolower(tostring(AccountObjectId)), UPN = tolower(tostring(AccountUpn))
+    | extend UserKey = case(isnotempty(ObjectId), strcat("id:", ObjectId),
+                           isnotempty(UPN), strcat("upn:", UPN), "")
+    | where isnotempty(UserKey)
+};
+let Review =
+    SignIns(ReviewStart, EndTime)
+    | project Timestamp, TenantKey, UserKey, AccountObjectId, AccountUpn,
+              Application, ClientAppUsed, OSPlatform, Browser, DeviceTrustType, IsManaged, IsCompliant,
+              DeviceId = trim(@"\s+", tostring(EntraIdDeviceId)),
+              AuthenticationRequirement, RiskLevelDuringSignIn, RiskEventTypes,
+              CountryKey = toupper(trim(@"\s+", tostring(Country))), City,
+              UAKey = trim(@"\s+", tostring(UserAgent)),
+              JA4Key = tolower(trim(@"\s+", tostring(GatewayJA4))),
+              IPKey = tolower(trim(@"\s+", tostring(IPAddress))),
+              RequestId, CorrelationId, ReportId;
+// Cache only the distinct review identities. Keep the 365-day event data out of the materialization cache.
+let ReviewUsers = materialize(Review | summarize by TenantKey, UserKey);
+let History =
+    SignIns(HistoryStart, ReviewStart)
+    | project Timestamp, TenantKey, UserKey, UPN,
+              DeviceId = trim(@"\s+", tostring(EntraIdDeviceId)),
+              CountryKey = toupper(trim(@"\s+", tostring(Country))),
+              UAKey = trim(@"\s+", tostring(UserAgent)),
+              JA4Key = tolower(trim(@"\s+", tostring(GatewayJA4))),
+              IPKey = tolower(trim(@"\s+", tostring(IPAddress)));
+let UserProfile = (Events:(Timestamp:datetime, TenantKey:string, UserKey:string, UPN:string,
+                           DeviceId:string, CountryKey:string, UAKey:string, JA4Key:string, IPKey:string)) {
+    Events
+    | summarize hint.shufflekey=UserKey arg_max(Timestamp, UPN), BaselineFirst = min(Timestamp),
+                BaselineSignIns = count(), MissingDeviceSignIns = countif(isempty(DeviceId)),
+                CountryObservations = countif(isnotempty(CountryKey)),
+                UAObservations = countif(isnotempty(UAKey)),
+                JA4Observations = countif(isnotempty(JA4Key)),
+                IPObservations = countif(isnotempty(IPKey))
+      by TenantKey, UserKey
+    | project-rename BaselineLast = Timestamp, BaselineUPN = UPN
+    | extend HistoricalMissingDevicePct = round(100.0 * MissingDeviceSignIns / BaselineSignIns, 1)
+    | extend DeviceIdBaseline = case(
+        BaselineSignIns < MinimumBaselineSignIns, "Limited history",
+        MissingDeviceSignIns == BaselineSignIns, "Always missing in baseline",
+        1.0 * MissingDeviceSignIns / BaselineSignIns >= 0.8, "Usually missing",
+        1.0 * MissingDeviceSignIns / BaselineSignIns <= 0.2, "Usually present",
+        "Mixed")
+};
+let HistoryForReviewUsers =
+    History | join kind=leftsemi hint.shufflekey=UserKey (ReviewUsers) on TenantKey, UserKey;
+let HistoryFeatures =
+    HistoryForReviewUsers
+    | project Timestamp, TenantKey, UserKey,
+              Values = pack_array(CountryKey, UAKey, JA4Key, IPKey)
+    | mv-expand with_itemindex=Feature Value = Values to typeof(string)
+    | where isnotempty(Value)
+    | summarize hint.shufflekey=UserKey LastSeen = max(Timestamp) by TenantKey, UserKey, Feature, Value;
+let ReviewLastSeen =
+    Review
+    | summarize hint.shufflekey=UserKey by TenantKey, UserKey, CountryKey, UAKey, JA4Key, IPKey
+    | mv-expand with_itemindex=Feature Value = pack_array(CountryKey, UAKey, JA4Key, IPKey) to typeof(string)
+    | join kind=leftouter hint.shufflekey=UserKey (HistoryFeatures) on TenantKey, UserKey, Feature, Value
+    | summarize hint.shufflekey=UserKey
+          CountryLastSeen = maxif(LastSeen, Feature == 0),
+          UserAgentLastSeen = maxif(LastSeen, Feature == 1),
+          JA4LastSeen = maxif(LastSeen, Feature == 2),
+          IPLastSeen = maxif(LastSeen, Feature == 3)
+      by TenantKey, UserKey, CountryKey, UAKey, JA4Key, IPKey;
+let IPSharing =
+    SignIns(HistoryStart, EndTime)
+    | where isnotempty(IPAddress)
+    | project TenantKey, UserKey, UPN, Timestamp, IPKey = tolower(trim(@"\s+", tostring(IPAddress)))
+    | where isnotempty(IPKey)
+    // Collapse repeat sign-ins per user before grouping by IP, including high-traffic egress IPs.
+    | summarize hint.shufflekey=UserKey SampleUPN = take_anyif(UPN, isnotempty(UPN)),
+                HadHistory = countif(Timestamp < ReviewStart) > 0,
+                HadReview = countif(Timestamp >= ReviewStart) > 0 by TenantKey, IPKey, UserKey
+    | join kind=leftsemi hint.shufflekey=IPKey
+        (Review | where isnotempty(IPKey) | summarize by TenantKey, IPKey) on TenantKey, IPKey
+    | summarize hint.shufflekey=IPKey HistoricalIPUsers = countif(HadHistory),
+                HistoricalIPUserSample = make_set_if(SampleUPN, HadHistory and isnotempty(SampleUPN), 15),
+                ReviewIPUsers = countif(HadReview) by TenantKey, IPKey;
+let Novelty = (CurrentValue:string, PriorSeen:datetime, Observations:long) {
+    case(isempty(CurrentValue), "Missing on event",
+         isnotnull(PriorSeen), "Seen before",
+         coalesce(Observations, 0) < MinimumFieldObservations, "Limited field history",
+         "New to user")
+};
+Review
+| join kind=leftouter hint.shufflekey=UserKey (UserProfile(HistoryForReviewUsers)) on TenantKey, UserKey
+| join kind=leftouter hint.shufflekey=UserKey (ReviewLastSeen)
+    on TenantKey, UserKey, CountryKey, UAKey, JA4Key, IPKey
+| extend DeviceIdBaseline = coalesce(DeviceIdBaseline, "No history"),
+         BaselineSignIns = coalesce(BaselineSignIns, 0),
+         CountryStatus = Novelty(CountryKey, CountryLastSeen, CountryObservations),
+         UserAgentStatus = Novelty(UAKey, UserAgentLastSeen, UAObservations),
+         JA4Status = Novelty(JA4Key, JA4LastSeen, JA4Observations),
+         IPStatus = Novelty(IPKey, IPLastSeen, IPObservations)
+| extend DeviceIdMissing = isempty(DeviceId),
+         UnexpectedMissingDeviceId = isempty(DeviceId) and DeviceIdBaseline == "Usually present"
+| extend SignalCount = iff(UnexpectedMissingDeviceId, 1, 0)
+                     + iff(CountryStatus == "New to user", 1, 0)
+                     + iff(UserAgentStatus == "New to user", 1, 0)
+                     + iff(JA4Status == "New to user", 1, 0)
+                     + iff(IPStatus == "New to user", 1, 0)
+| where not(ShowOnlyDeviations) or SignalCount > 0
+| join kind=leftouter hint.shufflekey=IPKey (IPSharing) on TenantKey, IPKey
+| extend OtherHistoricalIPUsers = iff(isnotempty(IPKey), HistoricalIPUsers - iff(isnotnull(IPLastSeen), 1, 0), long(null)),
+         OtherReviewIPUsers = iff(isnotempty(IPKey), ReviewIPUsers - 1, long(null))
+| project Timestamp, TenantKey, UserKey, AccountUpn, AccountObjectId, SignalCount,
+          Application, ClientAppUsed, OSPlatform, Browser, DeviceId, DeviceTrustType, IsManaged, IsCompliant,
+          DeviceIdMissing, UnexpectedMissingDeviceId, DeviceIdBaseline, HistoricalMissingDevicePct,
+          MissingDeviceSignIns = coalesce(MissingDeviceSignIns, 0), BaselineSignIns, BaselineFirst, BaselineLast,
+          AuthenticationRequirement, Country = CountryKey, City, CountryStatus, CountryLastSeen, CountryObservations,
+          UserAgent = UAKey, UserAgentStatus, UserAgentLastSeen, UAObservations,
+          GatewayJA4 = JA4Key, JA4Status, JA4LastSeen, JA4Observations,
+          IPAddress = IPKey, IPStatus, IPLastSeen, IPObservations, OtherHistoricalIPUsers, OtherReviewIPUsers,
+          OtherHistoricalIPUserSample = iff(isnull(IPLastSeen), HistoricalIPUserSample, dynamic(null)),
+          RiskLevelDuringSignIn, RiskEventTypes, RequestId, CorrelationId, ReportId
+| order by SignalCount desc, Timestamp desc

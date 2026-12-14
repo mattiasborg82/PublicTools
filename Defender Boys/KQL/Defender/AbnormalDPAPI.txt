@@ -1,0 +1,27 @@
+let Bucket = 1h;
+let End = bin(now(), Bucket);
+let Start = End - 7d;
+let TestBins = 24;
+let TestStart = End - TestBins * Bucket;
+let MinEvents = 10;
+let TargetDeviceIds = dynamic([]);
+DeviceEvents
+| where Timestamp >= Start and Timestamp < End
+| where ActionType == "DpapiAccessed"
+| where array_length(TargetDeviceIds) == 0 or DeviceId in (TargetDeviceIds)
+| where isnotempty(DeviceId) and isnotempty(InitiatingProcessFileName)
+| extend ProcessName = tolower(InitiatingProcessFileName),
+         ProcessPath = tolower(InitiatingProcessFolderPath)
+| make-series hint.shufflekey=DeviceId
+    DpapiEvents = count() default=0
+    on Timestamp from Start to End step Bucket
+    by DeviceId, DeviceName, ProcessName, ProcessPath
+| extend (Anomaly, Score, Baseline) =
+    series_decompose_anomalies(DpapiEvents, 2.5, 0, "avg", TestBins)
+| mv-expand Timestamp to typeof(datetime), DpapiEvents to typeof(long),
+            Anomaly to typeof(long), Score to typeof(real), Baseline to typeof(real)
+| where Timestamp >= TestStart and Anomaly == 1 and DpapiEvents >= MinEvents
+| project Timestamp, DeviceName, DeviceId, ProcessName, ProcessPath,
+          DpapiEvents, ExpectedEvents = round(Baseline, 1),
+          ExcessEvents = round(DpapiEvents - Baseline, 1), Score = round(Score, 2)
+| order by Score desc, ExcessEvents desc

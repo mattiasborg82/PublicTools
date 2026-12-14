@@ -1,0 +1,45 @@
+// Defender Boys 2026 - Potential Network scanning
+let Lookback = 24h;
+let Window = 5m;
+let MinHosts = 20;
+let FewPorts = 4;
+let MinPortsPerHost = 15;
+let MinPortsAcrossHosts = 20;
+let PrivateTargetsOnly = false;
+DeviceNetworkEvents
+| where Timestamp >= ago(Lookback)
+| where ActionType in ("ConnectionSuccess", "ConnectionFailed")
+| where isnotempty(RemoteIP) and RemotePort between (1 .. 65535)
+| where RemoteIPType !~ "Loopback"
+| where not(PrivateTargetsOnly) or RemoteIPType =~ "Private"
+| project Timestamp, DeviceId, DeviceName, Protocol, RemoteIP, RemotePort,
+          ActionType, InitiatingProcessFileName
+| mv-expand Grouping = dynamic(["All destinations", "By port", "By host"]) to typeof(string)
+| extend Focus = case(
+    Grouping == "By port", tostring(RemotePort),
+    Grouping == "By host", RemoteIP,
+    "")
+| summarize FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp),
+            Hosts = dcount(RemoteIP),
+            Ports = dcount(RemotePort),
+            FailedEvents = countif(ActionType == "ConnectionFailed"),
+            SuccessEvents = countif(ActionType == "ConnectionSuccess"),
+            SampleIPs = make_set(RemoteIP, 25),
+            SamplePorts = make_set(RemotePort, 30),
+            Processes = make_set_if(InitiatingProcessFileName,
+                                    isnotempty(InitiatingProcessFileName), 15)
+    by DeviceId, DeviceName, Protocol, WindowStart = bin(Timestamp, Window), Grouping, Focus
+| extend Pattern = case(
+    Grouping == "By port" and Hosts >= MinHosts, "Many hosts on one port",
+    Grouping == "By host" and Ports >= MinPortsPerHost, "Many ports on one host",
+    Grouping == "All destinations" and Hosts >= MinHosts and Ports between (2 .. FewPorts),
+        "Many hosts on a few ports",
+    Grouping == "All destinations" and Hosts >= 2 and Ports >= MinPortsAcrossHosts,
+        "Many ports across multiple hosts",
+    "")
+| where isnotempty(Pattern)
+| project WindowStart, FirstSeen, LastSeen, DeviceName, DeviceId, Protocol,
+          Pattern, Focus, Hosts, Ports, FailedEvents, SuccessEvents,
+          Processes, SampleIPs, SamplePorts
+| order by FailedEvents desc, Hosts desc, Ports desc

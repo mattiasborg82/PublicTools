@@ -1,0 +1,60 @@
+let Lookback = 1d;
+DeviceEvents
+| where Timestamp > ago(Lookback)
+| where ActionType == "LdapSearch"
+| extend AF = parse_json(AdditionalFields)
+| extend
+    AttributeList = tostring(AF.AttributeList),
+    DistinguishedName = tostring(AF.DistinguishedName),
+    ScopeOfSearch = tostring(AF.ScopeOfSearch),
+    SearchFilter = tostring(AF.SearchFilter)
+| summarize
+    LdapSearches = count(),
+    UniqueFilters = dcount(SearchFilter),
+    UniqueDNs = dcount(DistinguishedName),
+    ExampleFilters = make_set(SearchFilter, 10),
+    ExampleAttributes = make_set(AttributeList, 10),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp)
+    by DeviceName, InitiatingProcessAccountName, InitiatingProcessFileName, InitiatingProcessCommandLine
+| where LdapSearches >= 50 or UniqueFilters >= 15 or UniqueDNs >= 10
+| order by LdapSearches desc
+
+
+
+let Baseline =
+DeviceEvents
+| where Timestamp between (ago(15d) .. ago(1d))
+| where ActionType == "LdapSearch"
+| summarize BaselineDaily=count()/14.0 by DeviceName;
+let Current =
+DeviceEvents
+| where Timestamp > ago(1d)
+| where ActionType == "LdapSearch"
+| summarize CurrentDaily=count() by DeviceName;
+Current
+| join kind=inner Baseline on DeviceName
+| extend Ratio = todouble(CurrentDaily) / max_of(BaselineDaily,1)
+| where CurrentDaily > 100
+| where Ratio > 5
+| project DeviceName, CurrentDaily, BaselineDaily, Ratio
+| order by Ratio desc
+| where Ratio > 10 and BaselineDaily > 20
+
+
+let Historical =
+DeviceEvents
+| where Timestamp between (ago(30d) .. ago(1d))
+| where ActionType == "LdapSearch"
+| extend AF=parse_json(AdditionalFields)
+| extend SearchFilter=tostring(AF.SearchFilter)
+| summarize by DeviceName, SearchFilter;
+DeviceEvents
+| where Timestamp > ago(1d)
+| where ActionType == "LdapSearch"
+| extend AF=parse_json(AdditionalFields)
+| extend SearchFilter=tostring(AF.SearchFilter)
+| join kind=leftanti Historical on DeviceName, SearchFilter
+| summarize Count=count() by DeviceName, SearchFilter
+| where Count > 5
+| order by Count desc

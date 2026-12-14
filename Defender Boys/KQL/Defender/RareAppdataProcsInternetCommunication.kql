@@ -1,0 +1,146 @@
+// Defender Boys 2026
+let lookback = 3d;
+let baseline = 30d;
+let maxDevices = 3;
+let Signals =
+    DeviceNetworkEvents
+    | where Timestamp >= ago(baseline)
+    | where ActionType == "ConnectionSuccess"
+    | where InitiatingProcessFileName =~ "wksbroker.exe"
+        or InitiatingProcessFolderPath contains @"\AppData\"
+        or RemoteUrl has_any ("devtunnels", "visualstudio")
+    | extend Process = tolower(InitiatingProcessFileName),
+             RawPath = tolower(InitiatingProcessFolderPath),
+             RemoteHost = trim_end(@"\.", extract(
+                 @"^(?:[a-z][a-z0-9+.-]*://)?([^/:?#]+)", 1, tolower(RemoteUrl)))
+    | extend ProfilePath = extract(
+                 @"^[a-z]:\\users\\[^\\]+\\(appdata\\.+)$", 1, RawPath),
+             IsDevTunnel = RemoteHost endswith ".devtunnels.ms"
+                 or RemoteHost endswith ".rel.tunnels.api.visualstudio.com"
+    | where Process == "wksbroker.exe" or IsDevTunnel
+        or (isnotempty(ProfilePath) and RemoteIPType =~ "Public")
+    | extend NormalizedPath = coalesce(ProfilePath, RawPath),
+             Destination = coalesce(RemoteHost, RemoteIP),
+             HasHostConnectPath = IsDevTunnel and RemoteUrl contains "/api/v1/Host/Connect/";
+let Prevalence =
+    Signals
+    | summarize DevicesInBaseline = dcount(DeviceId) by Process, NormalizedPath;
+Signals
+| where Timestamp >= ago(lookback)
+| where isnotempty(Destination)
+| summarize FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            ConnectionEvents = count(), Active15mBins = dcount(bin(Timestamp, 15m)),
+            DevTunnelEvents = countif(IsDevTunnel),
+            HostConnectEvents = countif(HasHostConnectPath),
+            RemoteIPs = make_set_if(RemoteIP, isnotempty(RemoteIP), 20),
+            RemoteUrls = make_set_if(RemoteUrl, isnotempty(RemoteUrl), 20),
+            SHA1s = make_set_if(InitiatingProcessSHA1, isnotempty(InitiatingProcessSHA1), 10),
+            arg_max(Timestamp, InitiatingProcessFolderPath, InitiatingProcessCommandLine,
+                    InitiatingProcessAccountUpn, InitiatingProcessParentFileName)
+    by DeviceId, DeviceName, Process, NormalizedPath, Destination, RemotePort
+| join kind=inner Prevalence on Process, NormalizedPath
+| where Process == "wksbroker.exe" or DevTunnelEvents > 0
+    or (DevicesInBaseline <= maxDevices and ConnectionEvents >= 3 and Active15mBins >= 2)
+| project FirstSeen, LastSeen, DeviceName, Process, NormalizedPath, Destination, RemotePort,
+          ConnectionEvents, Active15mBins, DevTunnelEvents, HostConnectEvents,
+          DevicesInBaseline, RemoteIPs, RemoteUrls, SHA1s, InitiatingProcessFolderPath,
+          InitiatingProcessCommandLine, InitiatingProcessAccountUpn,
+          InitiatingProcessParentFileName, DeviceId
+| order by HostConnectEvents desc, DevTunnelEvents desc, DevicesInBaseline asc, LastSeen desc
+
+
+//TimeSeries
+
+let lookback = 3d;
+let baseline = 30d;
+let bucketSize = 1h;
+let maxDevices = 3;
+let minConnections = 3;
+let minActive15mBins = 2;
+let anomalyThreshold = 2.5;
+let seriesEnd = bin(now(), bucketSize);
+let seriesStart = seriesEnd - baseline;
+let reportStart = seriesEnd - lookback;
+let testPoints = toint(lookback / bucketSize);
+let Signals =
+    DeviceNetworkEvents
+    | where Timestamp >= seriesStart and Timestamp < seriesEnd
+    | where ActionType == "ConnectionSuccess"
+    | where InitiatingProcessFileName =~ "wksbroker.exe"
+        or InitiatingProcessFolderPath contains @"\AppData\"
+        or RemoteUrl has_any ("devtunnels", "visualstudio")
+    | extend Process = tolower(InitiatingProcessFileName),
+             RawPath = tolower(InitiatingProcessFolderPath),
+             RemoteHost = trim_end(@"\.", extract(
+                 @"^(?:[a-z][a-z0-9+.-]*://)?([^/:?#]+)", 1, tolower(RemoteUrl)))
+    | extend ProfilePath = extract(
+                 @"^[a-z]:\\users\\[^\\]+\\(appdata\\.+)$", 1, RawPath),
+             IsDevTunnel = RemoteHost endswith ".devtunnels.ms"
+                 or RemoteHost endswith ".rel.tunnels.api.visualstudio.com"
+    | where Process == "wksbroker.exe" or IsDevTunnel
+        or (isnotempty(ProfilePath) and RemoteIPType =~ "Public")
+    | extend NormalizedPath = coalesce(ProfilePath, RawPath),
+             Destination = coalesce(RemoteHost, RemoteIP),
+             HasHostConnectPath = IsDevTunnel and RemoteUrl contains "/api/v1/Host/Connect/";
+let Prevalence =
+    Signals
+    | summarize DevicesInBaseline = dcount(DeviceId) by Process, NormalizedPath;
+let Candidates = materialize(
+    Signals
+    | where Timestamp >= reportStart and isnotempty(Destination)
+    | summarize FirstSeen = min(Timestamp),
+                LastSeen = max(Timestamp),
+                ConnectionEvents = count(),
+                Active15mBins = dcount(bin(Timestamp, 15m)),
+                DevTunnelEvents = countif(IsDevTunnel),
+                HostConnectEvents = countif(HasHostConnectPath),
+                RemoteIPs = make_set_if(RemoteIP, isnotempty(RemoteIP), 20),
+                RemoteUrls = make_set_if(RemoteUrl, isnotempty(RemoteUrl), 20),
+                SHA1s = make_set_if(InitiatingProcessSHA1, isnotempty(InitiatingProcessSHA1), 10),
+                arg_max(Timestamp, DeviceName, InitiatingProcessFolderPath,
+                        InitiatingProcessCommandLine, InitiatingProcessAccountUpn,
+                        InitiatingProcessParentFileName)
+        by DeviceId, Process, NormalizedPath, Destination, RemotePort
+    | join kind=inner Prevalence on Process, NormalizedPath
+    | where Process == "wksbroker.exe" or DevTunnelEvents > 0
+        or (DevicesInBaseline <= maxDevices
+            and ConnectionEvents >= minConnections
+            and Active15mBins >= minActive15mBins)
+    | project-away Process1, NormalizedPath1, Timestamp
+);
+let CandidateKeys =
+    Candidates
+    | project DeviceId, Process, NormalizedPath, Destination, RemotePort;
+let ScoredHours =
+    Signals
+    | join kind=leftsemi CandidateKeys
+        on DeviceId, Process, NormalizedPath, Destination, RemotePort
+    | make-series HourlyConnections = count() default=0
+        on Timestamp from seriesStart to seriesEnd step bucketSize
+        by DeviceId, Process, NormalizedPath, Destination, RemotePort
+    | extend BaselineEventCount = tolong(series_sum(
+        array_slice(HourlyConnections, 0, array_length(HourlyConnections) - testPoints - 1)))
+    | extend (SpikeFlag, AnomalyScore, ExpectedConnections) =
+        series_decompose_anomalies(HourlyConnections, anomalyThreshold, 0, "avg", testPoints)
+    | mv-expand Timestamp, HourlyConnections, SpikeFlag, AnomalyScore, ExpectedConnections
+    | project DeviceId, Process, NormalizedPath, Destination, RemotePort, BaselineEventCount,
+              Hour = todatetime(Timestamp),
+              HourlyConnections = tolong(HourlyConnections),
+              SpikeFlag = toint(SpikeFlag),
+              AnomalyScore = todouble(AnomalyScore),
+              ExpectedConnections = round(todouble(ExpectedConnections), 2);
+ScoredHours
+| where Hour >= reportStart and HourlyConnections > 0
+| join kind=inner Candidates
+    on DeviceId, Process, NormalizedPath, Destination, RemotePort
+| extend IsNewDestination = BaselineEventCount == 0 and Hour == bin(FirstSeen, bucketSize)
+| where IsNewDestination or (BaselineEventCount > 0 and SpikeFlag == 1)
+| extend Finding = iff(IsNewDestination, "New destination", "Connection spike"),
+         AnomalyScore = iff(IsNewDestination, real(null), AnomalyScore)
+| project Hour, Finding, DeviceName, Process, Destination, RemotePort,
+          HourlyConnections, ExpectedConnections, AnomalyScore, BaselineEventCount,
+          ConnectionEvents, Active15mBins, DevicesInBaseline, DevTunnelEvents, HostConnectEvents,
+          FirstSeen, LastSeen, RemoteIPs, RemoteUrls, SHA1s, NormalizedPath,
+          InitiatingProcessFolderPath, InitiatingProcessCommandLine,
+          InitiatingProcessAccountUpn, InitiatingProcessParentFileName, DeviceId
+| order by HostConnectEvents desc, DevTunnelEvents desc, AnomalyScore desc, Hour desc
