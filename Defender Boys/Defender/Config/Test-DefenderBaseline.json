@@ -191,7 +191,8 @@
     "RebootRequired": null,
     "SmartAppControlExpiration": null,
     "SmartAppControlState": "On",
-    "TamperProtectionSource": {"in": ["Intune", "ATP "]},
+    "TamperProtectionSource": {"in": ["Intune", "ATP"]},
+
     "TroubleShootingDailyMaxQuota": null,
     "TroubleShootingDailyQuotaLeft": null,
     "TroubleShootingEndTime": null,
